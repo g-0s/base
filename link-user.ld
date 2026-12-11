@@ -12,7 +12,7 @@ SECTIONS {
         *(.rodata .rodata.*)
     }
 
-    .g-0s.meta : ALIGN(8) {
+    .g-0s.meta : ALIGN(4096) {
         KEEP(*(.g-0s.meta))
     }
 

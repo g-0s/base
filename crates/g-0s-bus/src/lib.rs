@@ -1,6 +1,21 @@
 #![no_std]
 #![deny(clippy::all)]
-#![forbid(unsafe_code)]
+
+#[cfg(feature = "bump-alloc")]
+pub mod alloc_bump;
+pub mod boot_page;
+pub mod sys;
+
+#[cfg(feature = "bump-alloc")]
+pub use alloc_bump::BumpAlloc;
+pub use boot_page::{
+    boot_page_mut, boot_page_ref, mapped_slice_mut, mapped_slice_ro, mapped_u32_slice_mut,
+    mapped_u32_slice_ro, write_boot_page, DmaBuffer, GopLinearFb, MmioRegion, UserBootPage,
+    SHARED_FB_MAX_H, SHARED_FB_MAX_W, SHARED_FB_PAGES, USER_BOOT_MAGIC, USER_BOOT_PAGE_VA,
+    USER_BUNDLE_VA, USER_DMA_VA, USER_FB_VA, USER_MMIO_VA, USER_SHARED_FB_VA, USER_STACK_BASE,
+    USER_STACK_PAGES, USER_STACK_TOP,
+};
+pub use sys::{ipc_regs, probe_read_u64, trigger_unmapped_fault, HwSyscall};
 
 /// Hardware MMIO register bus abstraction (real BAR/MMIO on bare metal, `MockMmio` at Tier 1).
 pub trait MmioBus {
@@ -53,7 +68,9 @@ pub mod opcode {
     pub const BLK_READ: u64 = 0x0101;
     pub const BLK_WRITE: u64 = 0x0102;
     pub const BLK_FLUSH_LOG: u64 = 0x0103;
+    pub const BLK_INJECT_CRASH: u64 = 0x010F;
     pub const GOP_PRESENT: u64 = 0x0200;
+    pub const UI_RENDER_FRAME: u64 = 0x0201;
     pub const USB_ENUM_PORT: u64 = 0x0300;
     pub const HID_POLL: u64 = 0x0400;
 }
