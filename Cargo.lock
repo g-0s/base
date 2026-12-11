@@ -175,6 +175,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "svc-iommu"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
 name = "svc-usb-core"
 version = "0.1.0"
 dependencies = [

@@ -9,6 +9,7 @@ members = [
     "crates/drv-nvme",
     "crates/drv-xhci",
     "crates/svc-usb-core",
+    "crates/svc-iommu",
     "crates/drv-hid",
     "crates/ui-sbm",
 ]

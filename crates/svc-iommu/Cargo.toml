@@ -1,0 +1,22 @@
+[package]
+name = "svc-iommu"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Userspace ACPI DMAR/IVRS/IORT parser and fail-closed IOMMU group policy service for g-0s"
+
+[lib]
+name = "svc_iommu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "svc-iommu"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
