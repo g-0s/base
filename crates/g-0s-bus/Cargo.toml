@@ -10,4 +10,3 @@ name = "g_0s_bus"
 path = "src/lib.rs"
 
 [dependencies]
-g-0s-abi = { path = "../../../abi" }
