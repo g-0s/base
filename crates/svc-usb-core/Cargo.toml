@@ -1,0 +1,23 @@
+[package]
+name = "svc-usb-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Pure userspace USB device enumeration and HID class routing service for g-0s"
+
+[lib]
+name = "svc_usb_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "svc-usb-core"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

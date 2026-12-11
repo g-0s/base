@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/g-0s-bus",
+    "crates/g-0s-init",
+    "crates/drv-serial",
+    "crates/drv-gop",
+    "crates/drv-virtio-blk",
+    "crates/drv-nvme",
+    "crates/drv-xhci",
+    "crates/svc-usb-core",
+    "crates/drv-hid",
+    "crates/ui-sbm",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

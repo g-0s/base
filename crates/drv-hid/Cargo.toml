@@ -1,0 +1,23 @@
+[package]
+name = "drv-hid"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "USB HID boot keyboard/mouse and VirtIO-input event decoder for g-0s"
+
+[lib]
+name = "drv_hid"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-hid"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

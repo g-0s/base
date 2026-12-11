@@ -1,0 +1,13 @@
+[package]
+name = "g-0s-bus"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-unsafe hardware bus traits and userspace IPC wire records for g-0s"
+
+[lib]
+name = "g_0s_bus"
+path = "src/lib.rs"
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }

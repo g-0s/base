@@ -1,0 +1,23 @@
+[package]
+name = "drv-xhci"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Isolated xHCI USB3 host controller driver for g-0s"
+
+[lib]
+name = "drv_xhci"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-xhci"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

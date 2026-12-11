@@ -1,0 +1,23 @@
+[package]
+name = "drv-serial"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Isolated UART serial driver for g-0s"
+
+[lib]
+name = "drv_serial"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-serial"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

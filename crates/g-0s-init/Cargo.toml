@@ -1,0 +1,23 @@
+[package]
+name = "g-0s-init"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Userspace supervisor and fault-recovery service for g-0s"
+
+[lib]
+name = "g_0s_init"
+path = "src/lib.rs"
+
+[[bin]]
+name = "g-0s-init"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

@@ -1,0 +1,23 @@
+[package]
+name = "ui-sbm"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Smart Boot Menu recovery UI service wired onto g-0s-abi rings"
+
+[lib]
+name = "ui_sbm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ui-sbm"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }

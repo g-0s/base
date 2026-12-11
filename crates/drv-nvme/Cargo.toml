@@ -1,0 +1,23 @@
+[package]
+name = "drv-nvme"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Isolated NVMe PCIe block driver with g-0s-log flush for g-0s"
+
+[lib]
+name = "drv_nvme"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-nvme"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-bus = { path = "../g-0s-bus" }
