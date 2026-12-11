@@ -21,4 +21,4 @@ bare-metal = ["g-0s-bus/bump-alloc", "dep:sbm-gfx"]
 [dependencies]
 g-0s-abi = { path = "../../../abi" }
 g-0s-bus = { path = "../g-0s-bus" }
-sbm-gfx = { path = "/Users/felg/gh/smart-boot-menu/sbm-common/crates/sbm-gfx", optional = true }
+sbm-gfx = { path = "../../../../smart-boot-menu/sbm-common/crates/sbm-gfx", optional = true }

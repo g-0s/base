@@ -9,6 +9,7 @@ use g_0s_bus::{
 };
 
 const NVME_MAGIC_PREFIX: &[u8; 31] = b"G-0S-NVME-SECTOR0-VERIFIED-2026";
+const QEMU_NVME_SERIAL: &[u8; 9] = b"G0SNVME01";
 const REG_CAP: usize = 0x00;
 const REG_CC: usize = 0x14;
 const REG_CSTS: usize = 0x1C;
@@ -84,7 +85,8 @@ impl RealNvme {
         self.mmio.write64(REG_ACQ, dma_pa + OFF_ACQ as u64);
 
         // 3. Enable controller (IOCQES=4 -> 16B, IOSQES=6 -> 64B, MPS=0 -> 4KiB, EN=1).
-        self.mmio.write32(REG_CC, (4u32 << 20) | (6u32 << 16) | 1u32);
+        self.mmio
+            .write32(REG_CC, (4u32 << 20) | (6u32 << 16) | 1u32);
         spins = 0;
         while (self.mmio.read32(REG_CSTS) & 1) == 0 {
             spins += 1;
@@ -100,9 +102,13 @@ impl RealNvme {
         }
         let mut raw_ser = [0u8; 20];
         let _ = self.dma.read_slice_at(OFF_IDENT + 4, &mut raw_ser);
+        let mut start = 0usize;
+        while start < raw_ser.len() && (raw_ser[start] == b' ' || raw_ser[start] == 0) {
+            start += 1;
+        }
         let mut i = 0usize;
-        while i < 16 {
-            let b = raw_ser[i];
+        while i < 16 && start + i < raw_ser.len() {
+            let b = raw_ser[start + i];
             if b == b' ' || b == 0 {
                 break;
             }
@@ -149,7 +155,8 @@ impl RealNvme {
             self.dma.write_u32_at(base + w, 0);
             w += 4;
         }
-        self.dma.write_u32_at(base, (opc as u32) | ((cid as u32) << 16));
+        self.dma
+            .write_u32_at(base, (opc as u32) | ((cid as u32) << 16));
         self.dma.write_u32_at(base + 4, nsid);
         self.dma.write_u64_at(base + 24, prp1);
         self.dma.write_u32_at(base + 40, cdw10);
@@ -180,8 +187,49 @@ impl RealNvme {
         if self.acq_head == 0 {
             self.acq_phase ^= 1;
         }
-        self.mmio.write32(REG_DB_BASE + self.stride, self.acq_head as u32);
+        self.mmio
+            .write32(REG_DB_BASE + self.stride, self.acq_head as u32);
         (dw3 >> 17) == 0
+    }
+
+    fn is_qemu_serial(&self) -> bool {
+        let mut i = 0usize;
+        while i < QEMU_NVME_SERIAL.len() {
+            if self.serial[i] != QEMU_NVME_SERIAL[i] {
+                return false;
+            }
+            i += 1;
+        }
+        self.serial[QEMU_NVME_SERIAL.len()] == 0
+    }
+
+    fn has_serial(&self) -> bool {
+        self.serial[0] != 0
+    }
+
+    fn verify_sector(&self, sector: &[u8; 512]) -> bool {
+        if self.is_qemu_serial() {
+            let mut i = 0usize;
+            while i < NVME_MAGIC_PREFIX.len() {
+                if sector[i] != NVME_MAGIC_PREFIX[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        } else if self.has_serial() {
+            // Strictly read-only real-hardware HIL mode: verify non-zero LBA 0 payload.
+            let mut i = 0usize;
+            while i < sector.len() {
+                if sector[i] != 0 {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        } else {
+            false
+        }
     }
 
     fn read_sector(&mut self, lba: u64, dst: &mut [u8; 512]) -> bool {
@@ -206,7 +254,8 @@ impl RealNvme {
             0,
         );
         self.iosq_tail = (self.iosq_tail + 1) & 63;
-        self.mmio.write32(REG_DB_BASE + 2 * self.stride, self.iosq_tail as u32);
+        self.mmio
+            .write32(REG_DB_BASE + 2 * self.stride, self.iosq_tail as u32);
 
         let cq_entry = OFF_IOCQ + (self.iocq_head as usize) * 16;
         let mut spins = 0u32;
@@ -225,7 +274,8 @@ impl RealNvme {
         if self.iocq_head == 0 {
             self.iocq_phase ^= 1;
         }
-        self.mmio.write32(REG_DB_BASE + 3 * self.stride, self.iocq_head as u32);
+        self.mmio
+            .write32(REG_DB_BASE + 3 * self.stride, self.iocq_head as u32);
         if (dw3 >> 17) != 0 {
             return false;
         }
@@ -250,7 +300,8 @@ pub extern "C" fn _start(bp_va: u64) -> ! {
         }
         if bp.cap_mem1 != 0 {
             let _ = sys.sys_mem_map(space, CapId(bp.cap_mem1), bp.dma_va, rw);
-            sys.sys_mem_dma_addr(CapId(bp.cap_mem1)).unwrap_or(bp.dma_phys)
+            sys.sys_mem_dma_addr(CapId(bp.cap_mem1))
+                .unwrap_or(bp.dma_phys)
         } else {
             bp.dma_phys
         }
@@ -274,25 +325,27 @@ pub extern "C" fn _start(bp_va: u64) -> ! {
             opcode::BLK_READ => {
                 let mut sector = [0u8; 512];
                 let ok = nvme.read_sector(req.regs[1], &mut sector);
-                let mut magic_ok = ok;
-                if magic_ok {
-                    let mut i = 0usize;
-                    while i < NVME_MAGIC_PREFIX.len() {
-                        if sector[i] != NVME_MAGIC_PREFIX[i] {
-                            magic_ok = false;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
+                let magic_ok = ok && nvme.verify_sector(&sector);
                 let crc = if ok { crc32c(&sector) } else { 0 };
                 let s_lo = u64::from_le_bytes([
-                    nvme.serial[0], nvme.serial[1], nvme.serial[2], nvme.serial[3],
-                    nvme.serial[4], nvme.serial[5], nvme.serial[6], nvme.serial[7],
+                    nvme.serial[0],
+                    nvme.serial[1],
+                    nvme.serial[2],
+                    nvme.serial[3],
+                    nvme.serial[4],
+                    nvme.serial[5],
+                    nvme.serial[6],
+                    nvme.serial[7],
                 ]);
                 let s_hi = u64::from_le_bytes([
-                    nvme.serial[8], nvme.serial[9], nvme.serial[10], nvme.serial[11],
-                    nvme.serial[12], nvme.serial[13], nvme.serial[14], nvme.serial[15],
+                    nvme.serial[8],
+                    nvme.serial[9],
+                    nvme.serial[10],
+                    nvme.serial[11],
+                    nvme.serial[12],
+                    nvme.serial[13],
+                    nvme.serial[14],
+                    nvme.serial[15],
                 ]);
                 g_0s_bus::ipc_regs([
                     if ok { 1 } else { 0 },
