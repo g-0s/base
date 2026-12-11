@@ -1,8 +1,11 @@
 use crate::PciBdf;
+use g_0s_abi::{CapId, CapRights, IommuMapReq, CAP_NONE};
 
 pub const MAX_TOPOLOGY_DEVICES: usize = 64;
 pub const MAX_TOPOLOGY_DEPTH: usize = 16;
 pub const MAX_TRUSTED_COLOCATIONS: usize = 16;
+pub const IOMMU_PAGE_SIZE: u64 = 4096;
+pub const MAX_IOMMU_MAP_REQS: usize = 32;
 
 /// PCIe Access Control Services (ACS) capability/control bits governing P2P DMA isolation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +57,9 @@ pub enum IommuPolicyError {
     CapacityExceeded,
     InvalidTopology,
     UntrustedColocationDenied,
+    InvalidMapping,
+    Misaligned,
+    WxViolation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +71,88 @@ pub struct DomainPlan {
     pub iommu_unit: u8,
     pub group_size: u8,
     pub colocated: bool,
+}
+
+/// Userspace DMA buffer descriptor translated into bounded `g_0s_abi::IommuMapReq` requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufferDesc {
+    pub mem_cap: CapId,
+    pub iova: u64,
+    pub len: u64,
+    pub rights: CapRights,
+}
+
+impl DomainPlan {
+    /// Converts a validated `DomainPlan` and DMA buffer descriptors into a bounded slice of
+    /// `g_0s_abi::IommuMapReq` entries, rejecting misaligned, overlapping, or W^X-violating maps.
+    pub fn to_iommu_map_reqs<'a>(
+        &self,
+        domain_cap: CapId,
+        buffers: &[DmaBufferDesc],
+        out: &'a mut [IommuMapReq],
+    ) -> Result<&'a [IommuMapReq], IommuPolicyError> {
+        build_iommu_map_reqs(self, domain_cap, buffers, out)
+    }
+}
+
+/// Zero-`unsafe` bridge converting a validated `DomainPlan` + DMA buffer descriptors into a
+/// bounded slice of `g_0s_abi::IommuMapReq` structs (rejecting misaligned or W^X-violating requests).
+pub fn build_iommu_map_reqs<'a>(
+    plan: &DomainPlan,
+    domain_cap: CapId,
+    buffers: &[DmaBufferDesc],
+    out: &'a mut [IommuMapReq],
+) -> Result<&'a [IommuMapReq], IommuPolicyError> {
+    if plan.domain_id == 0 || plan.group_id == 0 || domain_cap == CAP_NONE {
+        return Err(IommuPolicyError::InvalidMapping);
+    }
+    if buffers.is_empty() {
+        return Err(IommuPolicyError::InvalidMapping);
+    }
+    if buffers.len() > MAX_IOMMU_MAP_REQS || buffers.len() > out.len() {
+        return Err(IommuPolicyError::CapacityExceeded);
+    }
+
+    let page_mask = IOMMU_PAGE_SIZE - 1;
+    for (idx, buf) in buffers.iter().enumerate() {
+        if buf.mem_cap == CAP_NONE || buf.len == 0 {
+            return Err(IommuPolicyError::InvalidMapping);
+        }
+        if (buf.iova & page_mask) != 0 || (buf.len & page_mask) != 0 {
+            return Err(IommuPolicyError::Misaligned);
+        }
+        let end = buf
+            .iova
+            .checked_add(buf.len)
+            .ok_or(IommuPolicyError::InvalidMapping)?;
+        if buf.rights.violates_wx() {
+            return Err(IommuPolicyError::WxViolation);
+        }
+        if !buf.rights.contains(CapRights::DMA)
+            || !(buf.rights.contains(CapRights::READ) || buf.rights.contains(CapRights::WRITE))
+        {
+            return Err(IommuPolicyError::InvalidMapping);
+        }
+        for prev in &buffers[..idx] {
+            let prev_end = prev
+                .iova
+                .checked_add(prev.len)
+                .ok_or(IommuPolicyError::InvalidMapping)?;
+            if buf.iova < prev_end && prev.iova < end {
+                return Err(IommuPolicyError::InvalidMapping);
+            }
+        }
+        out[idx] = IommuMapReq {
+            domain_cap,
+            mem_cap: buf.mem_cap,
+            iova: buf.iova,
+            len: buf.len,
+            rights: buf.rights,
+            _pad: 0,
+        };
+    }
+
+    Ok(&out[..buffers.len()])
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,5 +358,148 @@ impl GroupPolicy {
         }
         self.owners[idx] = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_plan() -> DomainPlan {
+        DomainPlan {
+            bdf: PciBdf::new(0, 1, 0, 0),
+            compartment_id: 7,
+            group_id: 2,
+            domain_id: 2,
+            iommu_unit: 0,
+            group_size: 1,
+            colocated: false,
+        }
+    }
+
+    #[test]
+    fn domain_plan_to_iommu_map_reqs_converts_valid_buffers() {
+        let plan = sample_plan();
+        let rw_dma = CapRights::READ
+            .union(CapRights::WRITE)
+            .union(CapRights::DMA);
+        let ro_dma = CapRights::READ.union(CapRights::DMA);
+        let bufs = [
+            DmaBufferDesc {
+                mem_cap: CapId(10),
+                iova: 0x0010_0000,
+                len: 0x4000,
+                rights: rw_dma,
+            },
+            DmaBufferDesc {
+                mem_cap: CapId(11),
+                iova: 0x0020_0000,
+                len: 0x1000,
+                rights: ro_dma,
+            },
+        ];
+        let mut out = [IommuMapReq::default(); 4];
+        let reqs = plan
+            .to_iommu_map_reqs(CapId(99), &bufs, &mut out)
+            .expect("valid dma map reqs");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].domain_cap, CapId(99));
+        assert_eq!(reqs[0].mem_cap, CapId(10));
+        assert_eq!(reqs[0].iova, 0x0010_0000);
+        assert_eq!(reqs[0].len, 0x4000);
+        assert_eq!(reqs[0].rights, rw_dma);
+        assert_eq!(reqs[1].mem_cap, CapId(11));
+    }
+
+    #[test]
+    fn domain_plan_to_iommu_map_reqs_rejects_misaligned_wx_and_overlap() {
+        let plan = sample_plan();
+        let rw_dma = CapRights::READ
+            .union(CapRights::WRITE)
+            .union(CapRights::DMA);
+        let mut out = [IommuMapReq::default(); 4];
+
+        // Misaligned IOVA
+        let bad_iova = [DmaBufferDesc {
+            mem_cap: CapId(10),
+            iova: 0x1001,
+            len: 0x1000,
+            rights: rw_dma,
+        }];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &bad_iova, &mut out),
+            Err(IommuPolicyError::Misaligned)
+        );
+
+        // Misaligned length
+        let bad_len = [DmaBufferDesc {
+            mem_cap: CapId(10),
+            iova: 0x1000,
+            len: 0x1234,
+            rights: rw_dma,
+        }];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &bad_len, &mut out),
+            Err(IommuPolicyError::Misaligned)
+        );
+
+        // W^X violation
+        let bad_wx = [DmaBufferDesc {
+            mem_cap: CapId(10),
+            iova: 0x1000,
+            len: 0x1000,
+            rights: CapRights::WRITE
+                .union(CapRights::EXEC)
+                .union(CapRights::DMA),
+        }];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &bad_wx, &mut out),
+            Err(IommuPolicyError::WxViolation)
+        );
+
+        // Missing DMA right
+        let no_dma = [DmaBufferDesc {
+            mem_cap: CapId(10),
+            iova: 0x1000,
+            len: 0x1000,
+            rights: CapRights::READ,
+        }];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &no_dma, &mut out),
+            Err(IommuPolicyError::InvalidMapping)
+        );
+
+        // Overlapping IOVA regions
+        let overlap = [
+            DmaBufferDesc {
+                mem_cap: CapId(10),
+                iova: 0x1000,
+                len: 0x2000,
+                rights: rw_dma,
+            },
+            DmaBufferDesc {
+                mem_cap: CapId(11),
+                iova: 0x2000,
+                len: 0x1000,
+                rights: rw_dma,
+            },
+        ];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &overlap, &mut out),
+            Err(IommuPolicyError::InvalidMapping)
+        );
+
+        // Output slice too small
+        let mut tiny: [IommuMapReq; 0] = [];
+        let ok_one = [DmaBufferDesc {
+            mem_cap: CapId(10),
+            iova: 0x1000,
+            len: 0x1000,
+            rights: rw_dma,
+        }];
+        assert_eq!(
+            build_iommu_map_reqs(&plan, CapId(99), &ok_one, &mut tiny),
+            Err(IommuPolicyError::CapacityExceeded)
+        );
     }
 }

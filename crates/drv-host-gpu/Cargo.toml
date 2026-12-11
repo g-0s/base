@@ -1,0 +1,22 @@
+[package]
+name = "drv-host-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-copy GPU buffer registry, fence timeline, and DRM Native Context host protocol for g-0s V2"
+
+[lib]
+name = "drv_host_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-host-gpu"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }

@@ -1,0 +1,22 @@
+[package]
+name = "compat-linux"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Capability-scoped Starnix-style Linux syscall dispatcher core for g-0s V2"
+
+[lib]
+name = "compat_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "compat-linux"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }

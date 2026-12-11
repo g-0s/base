@@ -11,6 +11,8 @@ members = [
     "crates/svc-usb-core",
     "crates/svc-iommu",
     "crates/drv-hid",
+    "crates/drv-host-gpu",
+    "crates/compat-linux",
     "crates/ui-sbm",
 ]
 

@@ -1,9 +1,15 @@
 use g_0s_abi::{
-    CapId, CapRights, IpcMsg, SysError, SyscallBackend, SyscallNum, ThreadCtrlOp, CAP_NONE,
+    CapId, CapRights, IommuMapReq, IpcMsg, RestrictedReason, RestrictedState, SysError,
+    SyscallBackend, SyscallNum, ThreadCtrlOp, VmExitInfo, WaitItem, CAP_NONE,
 };
 
+pub const MAX_WAIT_MANY_ITEMS: usize = 64;
+
 pub const fn ipc_regs(regs: [u64; 6]) -> IpcMsg {
-    IpcMsg { regs, caps: [CAP_NONE, CAP_NONE] }
+    IpcMsg {
+        regs,
+        caps: [CAP_NONE, CAP_NONE],
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -39,7 +45,9 @@ fn raw_syscall(num: u32, a: [u64; 9]) -> RawRet {
             options(nostack),
         );
     }
-    RawRet { r: [r0, r1, r2, r3, r4, r5, r6, r7] }
+    RawRet {
+        r: [r0, r1, r2, r3, r4, r5, r6, r7],
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -77,12 +85,28 @@ fn raw_syscall(num: u32, a: [u64; 9]) -> RawRet {
             lateout("r11") _,
         );
     }
-    RawRet { r: [r0, r1, r2, r3, r4, r5, r6, r7] }
+    RawRet {
+        r: [r0, r1, r2, r3, r4, r5, r6, r7],
+    }
 }
 
-#[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
+#[cfg(not(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_os = "none"
+)))]
 fn raw_syscall(_num: u32, _a: [u64; 9]) -> RawRet {
-    RawRet { r: [(SysError::InvalidSyscall as i64) as u64, 0, 0, 0, 0, 0, 0, 0] }
+    RawRet {
+        r: [
+            (SysError::InvalidSyscall as i64) as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    }
 }
 
 fn decode_err(v: u64) -> Result<u64, SysError> {
@@ -127,7 +151,10 @@ impl HwSyscall {
         (ret.r[0], ret.r[1], ret.r[2])
     }
 
-    pub fn space_create_ext(budget_mem: CapId, fault_ep: CapId) -> Result<(CapId, CapId), SysError> {
+    pub fn space_create_ext(
+        budget_mem: CapId,
+        fault_ep: CapId,
+    ) -> Result<(CapId, CapId), SysError> {
         let ret = raw_syscall(
             SyscallNum::SpaceCreate as u32,
             [budget_mem.0 as u64, fault_ep.0 as u64, 0, 0, 0, 0, 0, 0, 0],
@@ -139,10 +166,115 @@ impl HwSyscall {
     pub fn read_fault_regs(thread_cap: CapId) -> Result<(u64, u64, u32), SysError> {
         let ret = raw_syscall(
             SyscallNum::ThreadCtrl as u32,
-            [thread_cap.0 as u64, ThreadCtrlOp::ReadFaultRegs as u64, 0, 0, 0, 0, 0, 0, 0],
+            [
+                thread_cap.0 as u64,
+                ThreadCtrlOp::ReadFaultRegs as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
         let pc = decode_err(ret.r[0])?;
         Ok((pc, ret.r[1], ret.r[2] as u32))
+    }
+
+    /// Invokes `SyscallNum::IommuCtrl` to apply an IOMMU domain control/mapping operation.
+    pub fn sys_iommu_ctrl(&self, op: u32, req: &IommuMapReq) -> Result<u64, SysError> {
+        if req.domain_cap == CAP_NONE || req.rights.violates_wx() {
+            return Err(SysError::InvalidRights);
+        }
+        let ret = raw_syscall(
+            SyscallNum::IommuCtrl as u32,
+            [
+                req.domain_cap.0 as u64,
+                op as u64,
+                req.mem_cap.0 as u64,
+                req.iova,
+                req.len,
+                req.rights.0 as u64,
+                (req as *const IommuMapReq) as u64,
+                0,
+                0,
+            ],
+        );
+        decode_err(ret.r[0])
+    }
+
+    /// Invokes `SyscallNum::VmEnter` to enter a `VmCap` guest vCPU until VM-exit.
+    pub fn sys_vm_enter(&self, vm_cap: CapId, vcpu_id: u32) -> Result<VmExitInfo, SysError> {
+        if vm_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        let ret = raw_syscall(
+            SyscallNum::VmEnter as u32,
+            [vm_cap.0 as u64, vcpu_id as u64, 0, 0, 0, 0, 0, 0, 0],
+        );
+        decode_err(ret.r[0])?;
+        Ok(VmExitInfo {
+            reason: ret.r[1] as u32,
+            _pad: 0,
+            gpa: ret.r[2],
+            info0: ret.r[3],
+            info1: ret.r[4],
+        })
+    }
+
+    /// Invokes `SyscallNum::RestrictedEnter` to execute in a restricted address-space view.
+    pub fn sys_restricted_enter(
+        &self,
+        space_cap: CapId,
+        state: &mut RestrictedState,
+        vector_vaddr: u64,
+    ) -> Result<RestrictedReason, SysError> {
+        if space_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        let ret = raw_syscall(
+            SyscallNum::RestrictedEnter as u32,
+            [
+                space_cap.0 as u64,
+                (state as *mut RestrictedState) as u64,
+                vector_vaddr,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        let code = decode_err(ret.r[0])?;
+        RestrictedReason::from_u32(code as u32).ok_or(SysError::InvalidArg)
+    }
+
+    /// Invokes `SyscallNum::WaitMany` to wait across up to `MAX_WAIT_MANY_ITEMS` wait items.
+    pub fn sys_wait_many(
+        &self,
+        items: &mut [WaitItem],
+        timeout_ns: u64,
+    ) -> Result<usize, SysError> {
+        if items.is_empty() || items.len() > MAX_WAIT_MANY_ITEMS {
+            return Err(SysError::InvalidArg);
+        }
+        let ret = raw_syscall(
+            SyscallNum::WaitMany as u32,
+            [
+                items.as_mut_ptr() as u64,
+                items.len() as u64,
+                timeout_ns,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        decode_err(ret.r[0]).map(|n| n as usize)
     }
 
     pub fn early_serial(msg: &[u8]) {
@@ -157,7 +289,17 @@ impl HwSyscall {
             }
             let _ = raw_syscall(
                 SyscallNum::EarlySerial as u32,
-                [chunk as u64, words[0], words[1], words[2], words[3], words[4], 0, 0, 0],
+                [
+                    chunk as u64,
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                    words[4],
+                    0,
+                    0,
+                    0,
+                ],
             );
             off += chunk;
         }
@@ -180,7 +322,12 @@ impl SyscallBackend for HwSyscall {
             SyscallNum::IpcCall as u32,
             [
                 ep.0 as u64,
-                msg.regs[0], msg.regs[1], msg.regs[2], msg.regs[3], msg.regs[4], msg.regs[5],
+                msg.regs[0],
+                msg.regs[1],
+                msg.regs[2],
+                msg.regs[3],
+                msg.regs[4],
+                msg.regs[5],
                 caps,
                 timeout_ns,
             ],
@@ -205,32 +352,72 @@ impl SyscallBackend for HwSyscall {
     }
 
     fn sys_notify(&self, cap: CapId, bits: u64) -> Result<(), SysError> {
-        let ret = raw_syscall(SyscallNum::Notify as u32, [cap.0 as u64, bits, 0, 0, 0, 0, 0, 0, 0]);
+        let ret = raw_syscall(
+            SyscallNum::Notify as u32,
+            [cap.0 as u64, bits, 0, 0, 0, 0, 0, 0, 0],
+        );
         decode_err(ret.r[0]).map(|_| ())
     }
 
     fn sys_wait(&self, cap: CapId, timeout_ns: u64) -> Result<u64, SysError> {
-        let ret = raw_syscall(SyscallNum::Wait as u32, [cap.0 as u64, timeout_ns, 0, 0, 0, 0, 0, 0, 0]);
+        let ret = raw_syscall(
+            SyscallNum::Wait as u32,
+            [cap.0 as u64, timeout_ns, 0, 0, 0, 0, 0, 0, 0],
+        );
         decode_err(ret.r[0])
     }
 
-    fn sys_cap_derive(&self, src: CapId, dst_slot: u32, rights: CapRights) -> Result<CapId, SysError> {
+    fn sys_cap_derive(
+        &self,
+        src: CapId,
+        dst_slot: u32,
+        rights: CapRights,
+    ) -> Result<CapId, SysError> {
         let ret = raw_syscall(
             SyscallNum::CapDerive as u32,
-            [src.0 as u64, dst_slot as u64, rights.0 as u64, 0, 0, 0, 0, 0, 0],
+            [
+                src.0 as u64,
+                dst_slot as u64,
+                rights.0 as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
         decode_err(ret.r[0]).map(|v| CapId(v as u32))
     }
 
     fn sys_cap_revoke(&self, cap: CapId) -> Result<(), SysError> {
-        let ret = raw_syscall(SyscallNum::CapRevoke as u32, [cap.0 as u64, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let ret = raw_syscall(
+            SyscallNum::CapRevoke as u32,
+            [cap.0 as u64, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
         decode_err(ret.r[0]).map(|_| ())
     }
 
-    fn sys_mem_map(&self, space: CapId, mem: CapId, vaddr: u64, flags: CapRights) -> Result<(), SysError> {
+    fn sys_mem_map(
+        &self,
+        space: CapId,
+        mem: CapId,
+        vaddr: u64,
+        flags: CapRights,
+    ) -> Result<(), SysError> {
         let ret = raw_syscall(
             SyscallNum::MemMap as u32,
-            [space.0 as u64, mem.0 as u64, vaddr, flags.0 as u64, 0, 0, 0, 0, 0],
+            [
+                space.0 as u64,
+                mem.0 as u64,
+                vaddr,
+                flags.0 as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
         decode_err(ret.r[0]).map(|_| ())
     }
@@ -244,7 +431,10 @@ impl SyscallBackend for HwSyscall {
     }
 
     fn sys_mem_dma_addr(&self, mem: CapId) -> Result<u64, SysError> {
-        let ret = raw_syscall(SyscallNum::MemDmaAddr as u32, [mem.0 as u64, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let ret = raw_syscall(
+            SyscallNum::MemDmaAddr as u32,
+            [mem.0 as u64, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
         decode_err(ret.r[0])
     }
 
@@ -263,7 +453,17 @@ impl SyscallBackend for HwSyscall {
     ) -> Result<CapId, SysError> {
         let ret = raw_syscall(
             SyscallNum::ThreadCreate as u32,
-            [space.0 as u64, budget_mem.0 as u64, entry, sp, arg, prio as u64, 0, 0, 0],
+            [
+                space.0 as u64,
+                budget_mem.0 as u64,
+                entry,
+                sp,
+                arg,
+                prio as u64,
+                0,
+                0,
+                0,
+            ],
         );
         decode_err(ret.r[0]).map(|v| CapId(v as u32))
     }
@@ -295,5 +495,62 @@ pub fn trigger_unmapped_fault() -> ! {
     unsafe { core::ptr::write_volatile(0x9000usize as *mut u64, 0xDEAD_C0DE) };
     loop {
         core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_syscall_wrappers_validate_and_dispatch_safely_on_host() {
+        let sys = HwSyscall;
+        let bad_wx = IommuMapReq {
+            domain_cap: CapId(1),
+            mem_cap: CapId(2),
+            iova: 0x1000,
+            len: 0x1000,
+            rights: CapRights::WRITE.union(CapRights::EXEC),
+            _pad: 0,
+        };
+        assert_eq!(sys.sys_iommu_ctrl(1, &bad_wx), Err(SysError::InvalidRights));
+
+        let good_req = IommuMapReq {
+            domain_cap: CapId(1),
+            mem_cap: CapId(2),
+            iova: 0x1000,
+            len: 0x1000,
+            rights: CapRights::READ.union(CapRights::DMA),
+            _pad: 0,
+        };
+        assert_eq!(
+            sys.sys_iommu_ctrl(1, &good_req),
+            Err(SysError::InvalidSyscall)
+        );
+
+        assert_eq!(sys.sys_vm_enter(CAP_NONE, 0), Err(SysError::InvalidCap));
+        assert_eq!(sys.sys_vm_enter(CapId(3), 0), Err(SysError::InvalidSyscall));
+
+        let mut st = RestrictedState::default();
+        assert_eq!(
+            sys.sys_restricted_enter(CAP_NONE, &mut st, 0x2000),
+            Err(SysError::InvalidCap)
+        );
+        assert_eq!(
+            sys.sys_restricted_enter(CapId(4), &mut st, 0x2000),
+            Err(SysError::InvalidSyscall)
+        );
+
+        let mut empty: [WaitItem; 0] = [];
+        assert_eq!(sys.sys_wait_many(&mut empty, 0), Err(SysError::InvalidArg));
+        let mut items = [WaitItem {
+            cap: CapId(5),
+            mask: 1,
+            observed: 0,
+        }];
+        assert_eq!(
+            sys.sys_wait_many(&mut items, 100),
+            Err(SysError::InvalidSyscall)
+        );
     }
 }

@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat-linux"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
 name = "core_maths"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -34,6 +41,13 @@ version = "0.1.0"
 dependencies = [
  "g-0s-abi",
  "g-0s-bus",
+]
+
+[[package]]
+name = "drv-host-gpu"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
 ]
 
 [[package]]

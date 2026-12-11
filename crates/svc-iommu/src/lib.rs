@@ -17,7 +17,10 @@ pub use iort::{
     IORT_ID_SINGLE_MAPPING, IORT_NODE_PCI_ROOT_COMPLEX, IORT_NODE_SMMU_V3,
 };
 pub use ivrs::{IvhdBlock, IvhdDeviceRange, IvhdEntryKind, IvrsTable};
-pub use policy::{AcsFlags, DomainPlan, GroupPolicy, IommuPolicyError, PciDeviceNode};
+pub use policy::{
+    build_iommu_map_reqs, AcsFlags, DmaBufferDesc, DomainPlan, GroupPolicy, IommuPolicyError,
+    PciDeviceNode, IOMMU_PAGE_SIZE, MAX_IOMMU_MAP_REQS,
+};
 
 g_0s_abi::declare_component_meta!(CapRights::SEND.bits() | CapRights::RECV.bits(), 64);
 
