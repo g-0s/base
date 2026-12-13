@@ -93,7 +93,22 @@ impl LinuxProcess {
                 self.arch.set_return(state, 0);
                 DispatchAction::WriteUname { out_ptr: args[0], arch: self.arch }
             }
-            LinuxSyscall::Getpid => self.ret_resume(state, self.pid as i64),
+            LinuxSyscall::Getpid | LinuxSyscall::Gettid => self.ret_resume(state, self.pid as i64),
+            LinuxSyscall::Getuid
+            | LinuxSyscall::Geteuid
+            | LinuxSyscall::Getgid
+            | LinuxSyscall::Getegid => self.ret_resume(state, 0),
+            LinuxSyscall::SetRobustList => {
+                if args[1] != ROBUST_LIST_HEAD_SIZE {
+                    return self.ret_resume(state, -errno::EINVAL);
+                }
+                self.robust_list_head = args[0];
+                self.ret_resume(state, 0)
+            }
+            LinuxSyscall::Readv => self.handle_rwv(state, args, false),
+            LinuxSyscall::Writev => self.handle_rwv(state, args, true),
+            LinuxSyscall::Mprotect => self.handle_mprotect(state, args),
+            LinuxSyscall::ArchPrctl => self.handle_arch_prctl(state, args),
             LinuxSyscall::ExitGroup => {
                 let code = args[0] as i32;
                 self.exited = true;
@@ -141,6 +156,32 @@ impl LinuxProcess {
             DispatchAction::WriteCap { fd: fd as u32, cap: entry.cap, buf_ptr, len }
         } else {
             DispatchAction::ReadCap { fd: fd as u32, cap: entry.cap, buf_ptr, len }
+        }
+    }
+
+    fn handle_rwv(&self, state: &mut RestrictedState, args: [u64; 6], is_write: bool) -> DispatchAction {
+        let (fd, iov_ptr, iovcnt_raw) = (args[0] as usize, args[1], args[2] as i64);
+        let Some(entry) = self.fds.get(fd).filter(|f| f.active) else {
+            return self.ret_resume(state, -errno::EBADF);
+        };
+        let need = if is_write { CapRights::WRITE } else { CapRights::READ };
+        if !entry.rights.contains(need) {
+            return self.ret_resume(state, -errno::EACCES);
+        }
+        if iovcnt_raw < 0 || iovcnt_raw > MAX_IOV as i64 {
+            return self.ret_resume(state, -errno::EINVAL);
+        }
+        let iovcnt = iovcnt_raw as usize;
+        if iovcnt == 0 {
+            return self.ret_resume(state, 0);
+        }
+        if iov_ptr == 0 {
+            return self.ret_resume(state, -errno::EFAULT);
+        }
+        if is_write {
+            DispatchAction::WritevCap { fd: fd as u32, cap: entry.cap, iov_ptr, iovcnt }
+        } else {
+            DispatchAction::ReadvCap { fd: fd as u32, cap: entry.cap, iov_ptr, iovcnt }
         }
     }
 
@@ -275,8 +316,8 @@ impl LinuxProcess {
             return self.ret_resume(state, -errno::EMFILE);
         };
         let cloexec = (flags & O_CLOEXEC) != 0;
-        self.fds[rfd] = FdEntry { active: true, cap: self.pipe_cap, rights: CapRights::READ, kind: FdKind::Pipe, offset: 0, cloexec };
-        self.fds[wfd] = FdEntry { active: true, cap: self.pipe_cap, rights: CapRights::WRITE, kind: FdKind::Pipe, offset: 0, cloexec };
+        self.fds[rfd] = FdEntry { active: true, cap: self.pipe_cap, rights: CapRights::READ, kind: FdKind::Pipe, offset: 0, cloexec, memfs_idx: 0 };
+        self.fds[wfd] = FdEntry { active: true, cap: self.pipe_cap, rights: CapRights::WRITE, kind: FdKind::Pipe, offset: 0, cloexec, memfs_idx: 0 };
         self.arch.set_return(state, 0);
         DispatchAction::PipeCreated { fds_ptr, read_fd: rfd as u32, write_fd: wfd as u32 }
     }
@@ -396,5 +437,65 @@ impl LinuxProcess {
         *slot = VmaSlot::EMPTY;
         self.arch.set_return(state, 0);
         DispatchAction::UnmapMemory { vaddr: addr, len }
+    }
+
+    fn handle_mprotect(&mut self, state: &mut RestrictedState, args: [u64; 6]) -> DispatchAction {
+        let (addr, len_raw, prot) = (args[0], args[1], args[2]);
+        let rights = match prot_to_rights(prot) {
+            Ok(r) => r,
+            Err(e) => return self.ret_resume(state, e),
+        };
+        if (addr & (LINUX_PAGE_SIZE - 1)) != 0 || len_raw == 0 {
+            return self.ret_resume(state, -errno::EINVAL);
+        }
+        let Some(len) = align_up_page(len_raw) else {
+            return self.ret_resume(state, -errno::ENOMEM);
+        };
+        let Some(end) = addr.checked_add(len) else {
+            return self.ret_resume(state, -errno::ENOMEM);
+        };
+        let Some(idx) = self
+            .vmas
+            .iter()
+            .position(|v| v.active && addr >= v.base && end <= v.base.saturating_add(v.len))
+        else {
+            return self.ret_resume(state, -errno::ENOMEM);
+        };
+        let orig = self.vmas[idx];
+        let orig_end = orig.base + orig.len;
+        let need_extra = usize::from(addr > orig.base) + usize::from(end < orig_end);
+        if self.vmas.iter().filter(|v| !v.active).count() < need_extra {
+            return self.ret_resume(state, -errno::ENOMEM);
+        }
+        self.vmas[idx] = VmaSlot { active: true, base: addr, len, rights };
+        if addr > orig.base {
+            if let Some(slot) = self.vmas.iter_mut().find(|v| !v.active) {
+                *slot = VmaSlot { active: true, base: orig.base, len: addr - orig.base, rights: orig.rights };
+            }
+        }
+        if end < orig_end {
+            if let Some(slot) = self.vmas.iter_mut().find(|v| !v.active) {
+                *slot = VmaSlot { active: true, base: end, len: orig_end - end, rights: orig.rights };
+            }
+        }
+        self.arch.set_return(state, 0);
+        DispatchAction::ProtectMemory { vaddr: addr, len, rights }
+    }
+
+    fn handle_arch_prctl(&mut self, state: &mut RestrictedState, args: [u64; 6]) -> DispatchAction {
+        match args[0] {
+            ARCH_SET_FS => {
+                state.tls = args[1];
+                self.ret_resume(state, 0)
+            }
+            ARCH_GET_FS => {
+                if args[1] == 0 {
+                    return self.ret_resume(state, -errno::EFAULT);
+                }
+                self.arch.set_return(state, 0);
+                DispatchAction::WriteTls { out_ptr: args[1], tls: state.tls }
+            }
+            _ => self.ret_resume(state, -errno::EINVAL),
+        }
     }
 }

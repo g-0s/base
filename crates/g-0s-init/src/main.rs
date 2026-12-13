@@ -6,7 +6,7 @@ use compat_linux::{FdKind, LinuxArch, LinuxProcess};
 use core::panic::PanicInfo;
 use g_0s_abi::{
     CapId, CapRights, ComponentEntry, CrashLogHeader, ImgHeader, IommuMapReq, RestrictedState,
-    SysError, SyscallBackend, ThreadCtrlOp, WaitItem, ABI_SCHEMA_HASH, IMG_MAGIC,
+    SysError, SyscallBackend, ThreadCtrlOp, VmMemRegion, WaitItem, ABI_SCHEMA_HASH, IMG_MAGIC,
 };
 use g_0s_bus::{
     boot_page_mut, mapped_slice_mut, mapped_slice_ro, opcode, probe_read_u64, write_boot_page,
@@ -252,7 +252,28 @@ fn probe_v2_syscalls(sys: &HwSyscall, bp: &UserBootPage) -> bool {
         && items[0].observed == 0x10
         && sys.sys_wait(CapId(bp.cap_notify), 0) == Ok(0x02);
 
-    iommu_ok && wait_ok
+    let vm_ok = if let Ok(vm) = sys.vm_create() {
+        let wx_reg = VmMemRegion {
+            vm_cap: vm,
+            mem_cap: CapId(bp.cap_mem7),
+            gpa: 0x4000_0000,
+            len: 4096,
+            rights: CapRights::READ.union(CapRights::WRITE).union(CapRights::EXEC),
+            _pad: 0,
+        };
+        let rw_reg = VmMemRegion {
+            rights: CapRights::READ.union(CapRights::WRITE),
+            ..wx_reg
+        };
+        sys.vm_map_stage2(&wx_reg) == Err(SysError::InvalidRights)
+            && sys.vm_map_stage2(&rw_reg).is_ok()
+            && sys.vm_unmap_stage2(vm, 0x4000_0000).is_ok()
+            && sys.sys_cap_revoke(vm).is_ok()
+    } else {
+        false
+    };
+
+    iommu_ok && wait_ok && vm_ok
 }
 
 fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
@@ -270,15 +291,29 @@ fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
     }
     let page = mapped_slice_mut(GUEST_SCRATCH_VA, 4096);
     page.fill(0);
+    const TLS_VAL: u64 = 0xCAFE_BABE_1234_5678;
     #[cfg(target_arch = "aarch64")]
-    {
-        const CODE: [u32; 9] = [
+    let expected_tls: u64 = {
+        const CODE: [u32; 22] = [
+            0xd53b_d049,
+            0x5800_04aa,
+            0xca0a_012b,
+            0xd280_15c8,
+            0xd400_0001,
+            0xaa00_016b,
             0xd280_0020,
-            0x1000_01e1,
+            0x9100_03e1,
+            0xd280_0e28,
+            0xd400_0001,
+            0xaa00_016b,
+            0xd280_0020,
+            0x1000_0281,
             0xd280_0222,
             0xd280_0808,
             0xd400_0001,
             0xd100_4400,
+            0xaa00_016b,
+            0xaa0b_03e0,
             0xd280_0bc8,
             0xd400_0001,
             0x1400_0000,
@@ -288,18 +323,29 @@ fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
             page[i * 4..i * 4 + 4].copy_from_slice(&CODE[i].to_le_bytes());
             i += 1;
         }
-    }
+        page[0x80..0x80 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+        page[0x98..0xA0].copy_from_slice(&TLS_VAL.to_le_bytes());
+        TLS_VAL
+    };
     #[cfg(target_arch = "x86_64")]
-    {
-        const CODE: [u8; 48] = [
-            0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x32, 0x00, 0x00, 0x00,
-            0x48, 0xc7, 0xc2, 0x11, 0x00, 0x00, 0x00, 0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,
-            0x0f, 0x05, 0x48, 0x83, 0xe8, 0x11, 0x48, 0x89, 0xc7, 0x48, 0xc7, 0xc0, 0xe7, 0x00,
-            0x00, 0x00, 0x0f, 0x05, 0xeb, 0xfe,
+    let expected_tls: u64 = {
+        const CODE: [u8; 90] = [
+            0x64, 0x4c, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00,
+            0x4c, 0x8b, 0x2d, 0x68, 0x00, 0x00, 0x00,
+            0x4d, 0x31, 0xec,
+            0xb8, 0x66, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x49, 0x09, 0xc4,
+            0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xe6,
+            0xb8, 0xe4, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x49, 0x09, 0xc4,
+            0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x25, 0x00, 0x00, 0x00,
+            0xba, 0x11, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05,
+            0x48, 0x83, 0xe8, 0x11, 0x49, 0x09, 0xc4,
+            0x4c, 0x89, 0xe7, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xfe,
         ];
         page[..CODE.len()].copy_from_slice(&CODE);
-    }
-    page[0x40..0x40 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+        page[0x60..0x60 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+        page[0x78..0x80].copy_from_slice(&TLS_VAL.to_le_bytes());
+        LINUX_GUEST_CODE_VA + 0x78
+    };
     if sys.sys_mem_unmap(self_sp, GUEST_SCRATCH_VA, 1).is_err() {
         return false;
     }
@@ -346,16 +392,20 @@ fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
     let mut st = RestrictedState {
         pc: LINUX_GUEST_CODE_VA,
         sp: GUEST_STACK_VA + 0x0F00,
+        tls: expected_tls,
         ..RestrictedState::default()
     };
     let mut wrote_ok = false;
     let mut exited_ok = false;
+    let mut exits = 0u32;
     let mut step = 0usize;
     while step < 8 {
         let Ok(reason) = sys.sys_restricted_enter(guest_sp, &mut st, 0) else {
             break;
         };
+        exits += 1;
         match step_linux_guest_probe(&mut proc, &mut st, reason, LINUX_GUEST_CODE_VA, ro_view) {
+            GuestStepResult::Continue => {}
             GuestStepResult::WrotePayload => wrote_ok = true,
             GuestStepResult::ExitedZero => {
                 exited_ok = true;
@@ -366,7 +416,7 @@ fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
         step += 1;
     }
     let _ = sys.sys_mem_unmap(self_sp, GUEST_SCRATCH_VA, 1);
-    if wrote_ok && exited_ok {
+    if wrote_ok && exited_ok && exits >= 4 && st.tls == expected_tls {
         bp.report_linux_guest_ok = 1;
         true
     } else {

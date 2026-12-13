@@ -1,6 +1,7 @@
 use g_0s_abi::{
     CapId, CapRights, IommuMapReq, IpcMsg, RestrictedReason, RestrictedState, SysError,
-    SyscallBackend, SyscallNum, ThreadCtrlOp, VmExitInfo, WaitItem, CAP_NONE,
+    SyscallBackend, SyscallNum, ThreadCtrlOp, VmCtrlOp, VmExitInfo, VmMemRegion, WaitItem,
+    CAP_NONE,
 };
 
 pub const MAX_WAIT_MANY_ITEMS: usize = 64;
@@ -239,27 +240,37 @@ impl HwSyscall {
         self.sys_iommu_ctrl(4, domain_cap.0 as u64, iova, arg2)
     }
 
-    /// Invokes `SyscallNum::VmEnter` (`a[0]=vm_cap, a[1]=&mut VmExitInfo, a[2]=kick_flags`).
+    /// Invokes `SyscallNum::VmEnter` (`a[0]=op, a[1]=a0, a[2]=a1, a[3]=a2`).
+    pub fn sys_vm_ctrl(&self, op: VmCtrlOp, a0: u64, a1: u64, a2: u64) -> Result<u64, SysError> {
+        let ret = raw_syscall(SyscallNum::VmEnter as u32, [op as u64, a0, a1, a2, 0, 0, 0, 0, 0]);
+        decode_err(ret.r[0])
+    }
+
+    pub fn vm_create(&self) -> Result<CapId, SysError> {
+        self.sys_vm_ctrl(VmCtrlOp::Create, 0, 0, 0).map(|v| CapId(v as u32))
+    }
+
+    pub fn vm_map_stage2(&self, req: &VmMemRegion) -> Result<(), SysError> {
+        if req.vm_cap == CAP_NONE || req.mem_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        self.sys_vm_ctrl(VmCtrlOp::MapStage2, (req as *const VmMemRegion) as u64, 0, 0).map(|_| ())
+    }
+
+    pub fn vm_unmap_stage2(&self, vm: CapId, gpa: u64) -> Result<(), SysError> {
+        if vm == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        self.sys_vm_ctrl(VmCtrlOp::UnmapStage2, vm.0 as u64, gpa, 0).map(|_| ())
+    }
+
+    /// Invokes `SyscallNum::VmEnter` (`VmCtrlOp::Enter`).
     pub fn sys_vm_enter(&self, vm_cap: CapId, kick_flags: u64) -> Result<VmExitInfo, SysError> {
         if vm_cap == CAP_NONE {
             return Err(SysError::InvalidCap);
         }
         let mut exit = VmExitInfo::default();
-        let ret = raw_syscall(
-            SyscallNum::VmEnter as u32,
-            [
-                vm_cap.0 as u64,
-                (&mut exit as *mut VmExitInfo) as u64,
-                kick_flags,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-        );
-        decode_err(ret.r[0])?;
+        self.sys_vm_ctrl(VmCtrlOp::Enter, vm_cap.0 as u64, (&mut exit as *mut VmExitInfo) as u64, kick_flags)?;
         Ok(exit)
     }
 
@@ -592,6 +603,25 @@ mod tests {
             Err(SysError::InvalidSyscall)
         );
 
+        assert_eq!(sys.vm_create(), Err(SysError::InvalidSyscall));
+        let bad_vm_reg = VmMemRegion {
+            vm_cap: CAP_NONE,
+            mem_cap: CapId(2),
+            gpa: 0x4000_0000,
+            len: 4096,
+            rights: CapRights::READ.union(CapRights::WRITE),
+            _pad: 0,
+        };
+        assert_eq!(sys.vm_map_stage2(&bad_vm_reg), Err(SysError::InvalidCap));
+        assert_eq!(
+            sys.vm_map_stage2(&VmMemRegion {
+                vm_cap: CapId(3),
+                ..bad_vm_reg
+            }),
+            Err(SysError::InvalidSyscall)
+        );
+        assert_eq!(sys.vm_unmap_stage2(CAP_NONE, 0x4000_0000), Err(SysError::InvalidCap));
+        assert_eq!(sys.vm_unmap_stage2(CapId(3), 0x4000_0000), Err(SysError::InvalidSyscall));
         assert_eq!(sys.sys_vm_enter(CAP_NONE, 0), Err(SysError::InvalidCap));
         assert_eq!(sys.sys_vm_enter(CapId(3), 1), Err(SysError::InvalidSyscall));
 

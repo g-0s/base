@@ -375,6 +375,7 @@ pub fn init_restricted_state(elf: &LoadedElf, initial_sp: u64) -> RestrictedStat
         regs: [0; 16],
         trap_code: 0,
         trap_addr: 0,
+        tls: 0,
     }
 }
 

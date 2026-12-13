@@ -4,6 +4,7 @@
 
 pub mod abi;
 pub mod elf;
+pub mod memfs;
 pub mod process;
 pub mod syscall;
 
@@ -18,13 +19,14 @@ pub use elf::{
     build_initial_stack, init_restricted_state, load_linux_process, materialize_segment,
     parse_and_validate_elf, ElfError, ElfType, LoadSegment, LoadedElf, ProcessSpawnSpec,
 };
+pub use memfs::{MemFs, MemFsEntry, MAX_MEMFS_FILES, OS_RELEASE_DATA, OS_RELEASE_PATH};
 pub use syscall::{
     errno, DispatchAction, FdEntry, FdKind, LinuxArch, LinuxProcess, LinuxSyscall, UtsName,
-    AT_EMPTY_PATH, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, F_DUPFD, F_DUPFD_CLOEXEC,
-    F_GETFD, F_GETFL, F_SETFD, F_SETFL, GRND_NONBLOCK, GRND_RANDOM, LINUX_PAGE_SIZE, MAX_FDS,
-    MAX_GRANTED_PATHS, MAX_PATH_LEN, MAX_VMAS, O_ACCMODE, O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ, PROT_WRITE, SIG_BLOCK, SIG_SETMASK,
-    SIG_UNBLOCK,
+    ARCH_GET_FS, ARCH_SET_FS, AT_EMPTY_PATH, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME,
+    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, GRND_NONBLOCK, GRND_RANDOM,
+    LINUX_PAGE_SIZE, MAX_FDS, MAX_GRANTED_PATHS, MAX_IOV, MAX_PATH_LEN, MAX_VMAS, O_ACCMODE,
+    O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PROT_EXEC, PROT_READ,
+    PROT_WRITE, ROBUST_LIST_HEAD_SIZE, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
 };
 
 #[cfg(test)]
@@ -32,7 +34,7 @@ mod tests {
     use super::*;
     use crate::elf::tests::build_test_elf;
     use crate::elf::{EM_AARCH64, EM_X86_64, ET_DYN};
-    use g_0s_abi::{CapId, RestrictedReason, RestrictedState};
+    use g_0s_abi::{CapId, RestrictedReason, RestrictedState, CAP_NONE};
 
     fn mk_call(state: &mut RestrictedState, arch: LinuxArch, sc: LinuxSyscall, args: [u64; 6]) {
         state.regs[0..6].copy_from_slice(&args);
@@ -328,5 +330,199 @@ mod tests {
             proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
             assert_eq!(arch.get_return(&st), -errno::EBADF);
         }
+    }
+
+    #[test]
+    fn wave6_musl_syscalls_and_tls_and_mprotect_work() {
+        for arch in [LinuxArch::Aarch64, LinuxArch::X86_64] {
+            let mut proc =
+                LinuxProcess::new(arch, 77, 0x1000_0000, 0x1010_0000, 0x2000_0000, CapId(88));
+            let mut st = RestrictedState::default();
+            proc.grant_fd(0, CapId(9), CapRights::READ, FdKind::Pipe)
+                .expect("grant stdin");
+            proc.grant_fd(1, CapId(10), CapRights::WRITE, FdKind::Console)
+                .expect("grant stdout");
+
+            // Identity syscalls: gettid, getuid, geteuid, getgid, getegid
+            mk_call(&mut st, arch, LinuxSyscall::Gettid, [0; 6]);
+            assert_eq!(proc.dispatch_restricted(&mut st, RestrictedReason::Syscall), DispatchAction::Resume);
+            assert_eq!(arch.get_return(&st), 77);
+
+            for sc in [
+                LinuxSyscall::Getuid,
+                LinuxSyscall::Geteuid,
+                LinuxSyscall::Getgid,
+                LinuxSyscall::Getegid,
+            ] {
+                mk_call(&mut st, arch, sc, [0; 6]);
+                assert_eq!(proc.dispatch_restricted(&mut st, RestrictedReason::Syscall), DispatchAction::Resume);
+                assert_eq!(arch.get_return(&st), 0);
+            }
+
+            // set_robust_list validates len == 24
+            mk_call(&mut st, arch, LinuxSyscall::SetRobustList, [0x4000, 16, 0, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EINVAL);
+
+            mk_call(&mut st, arch, LinuxSyscall::SetRobustList, [0x4000, ROBUST_LIST_HEAD_SIZE, 0, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), 0);
+            assert_eq!(proc.robust_list_head(), 0x4000);
+
+            // mprotect W^X rejection and VMA update
+            mk_call(&mut st, arch, LinuxSyscall::Mmap, [0, 8192, PROT_READ | PROT_WRITE, 0, u64::MAX, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            let mapped = arch.get_return(&st) as u64;
+            assert_eq!(proc.vma_rights(mapped), Some(CapRights::READ.union(CapRights::WRITE)));
+
+            mk_call(&mut st, arch, LinuxSyscall::Mprotect, [mapped, 4096, PROT_WRITE | PROT_EXEC, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EACCES);
+
+            mk_call(&mut st, arch, LinuxSyscall::Mprotect, [mapped + 1, 4096, PROT_READ, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EINVAL);
+
+            mk_call(&mut st, arch, LinuxSyscall::Mprotect, [0x9000_0000, 4096, PROT_READ, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::ENOMEM);
+
+            mk_call(&mut st, arch, LinuxSyscall::Mprotect, [mapped, 4096, PROT_READ | PROT_EXEC, 0, 0, 0]);
+            assert_eq!(
+                proc.dispatch_restricted(&mut st, RestrictedReason::Syscall),
+                DispatchAction::ProtectMemory {
+                    vaddr: mapped,
+                    len: 4096,
+                    rights: CapRights::READ.union(CapRights::EXEC),
+                }
+            );
+            assert_eq!(arch.get_return(&st), 0);
+            assert_eq!(proc.vma_rights(mapped), Some(CapRights::READ.union(CapRights::EXEC)));
+            assert_eq!(proc.vma_rights(mapped + 4096), Some(CapRights::READ.union(CapRights::WRITE)));
+
+            // writev scatter-gather + readv fail-closed checks
+            mk_call(&mut st, arch, LinuxSyscall::Writev, [99, 0x5000, 2, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EBADF);
+
+            mk_call(&mut st, arch, LinuxSyscall::Writev, [0, 0x5000, 2, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EACCES);
+
+            mk_call(&mut st, arch, LinuxSyscall::Writev, [1, 0x5000, 2, 0, 0, 0]);
+            assert_eq!(
+                proc.dispatch_restricted(&mut st, RestrictedReason::Syscall),
+                DispatchAction::WritevCap {
+                    fd: 1,
+                    cap: CapId(10),
+                    iov_ptr: 0x5000,
+                    iovcnt: 2,
+                }
+            );
+            let mut out = [0u8; 32];
+            let written = proc.writev_iov(1, &[b"hello-", b"musl\n"], &mut out).expect("writev_iov");
+            assert_eq!(&out[..written], b"hello-musl\n");
+            assert_eq!(proc.writev_iov(0, &[b"bad"], &mut out), Err(-errno::EACCES));
+            assert_eq!(proc.writev_iov(25, &[b"bad"], &mut out), Err(-errno::EBADF));
+
+            mk_call(&mut st, arch, LinuxSyscall::Readv, [1, 0x5000, 1, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EACCES);
+
+            mk_call(&mut st, arch, LinuxSyscall::Readv, [0, 0x5000, -1i64 as u64, 0, 0, 0]);
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+            assert_eq!(arch.get_return(&st), -errno::EINVAL);
+
+            mk_call(&mut st, arch, LinuxSyscall::Readv, [0, 0x5000, 3, 0, 0, 0]);
+            assert_eq!(
+                proc.dispatch_restricted(&mut st, RestrictedReason::Syscall),
+                DispatchAction::ReadvCap {
+                    fd: 0,
+                    cap: CapId(9),
+                    iov_ptr: 0x5000,
+                    iovcnt: 3,
+                }
+            );
+        }
+
+        // arch_prctl on x86_64 vs ENOSYS on aarch64
+        let mut x86_proc = LinuxProcess::new(LinuxArch::X86_64, 1, 0x1000, 0x2000, 0x3000, CapId(1));
+        let mut st = RestrictedState::default();
+        mk_call(&mut st, LinuxArch::X86_64, LinuxSyscall::ArchPrctl, [ARCH_SET_FS, 0xCAFE_BABE_1234_5678, 0, 0, 0, 0]);
+        assert_eq!(x86_proc.dispatch_restricted(&mut st, RestrictedReason::Syscall), DispatchAction::Resume);
+        assert_eq!(LinuxArch::X86_64.get_return(&st), 0);
+        assert_eq!(st.tls, 0xCAFE_BABE_1234_5678);
+
+        mk_call(&mut st, LinuxArch::X86_64, LinuxSyscall::ArchPrctl, [ARCH_GET_FS, 0x7000, 0, 0, 0, 0]);
+        assert_eq!(
+            x86_proc.dispatch_restricted(&mut st, RestrictedReason::Syscall),
+            DispatchAction::WriteTls {
+                out_ptr: 0x7000,
+                tls: 0xCAFE_BABE_1234_5678,
+            }
+        );
+        assert_eq!(LinuxArch::X86_64.get_return(&st), 0);
+
+        mk_call(&mut st, LinuxArch::X86_64, LinuxSyscall::ArchPrctl, [0x9999, 0, 0, 0, 0, 0]);
+        x86_proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+        assert_eq!(LinuxArch::X86_64.get_return(&st), -errno::EINVAL);
+
+        let mut arm_proc = LinuxProcess::new(LinuxArch::Aarch64, 1, 0x1000, 0x2000, 0x3000, CapId(1));
+        st.regs[8] = 158;
+        arm_proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), -errno::ENOSYS);
+    }
+
+    #[test]
+    fn memfs_etc_os_release_capability_gating_and_read_close_flow() {
+        let mut proc =
+            LinuxProcess::new(LinuxArch::Aarch64, 9, 0x1000, 0x2000, 0x3000, CapId(1));
+        let mut st = RestrictedState::default();
+
+        // Ungranted built-in /etc/os-release fails closed with -EACCES; unknown path -> -ENOENT.
+        proc.complete_openat(&mut st, b"/etc/os-release", O_RDONLY);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), -errno::EACCES);
+        proc.complete_openat(&mut st, b"/etc/missing", O_RDONLY);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), -errno::ENOENT);
+
+        // Grant /etc/os-release explicitly.
+        proc.grant_memfs(OS_RELEASE_PATH).expect("grant os-release");
+        proc.complete_openat(&mut st, b"/etc/os-release", O_WRONLY);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), -errno::EACCES);
+        proc.complete_openat(&mut st, b"/etc/os-release", O_RDWR);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), -errno::EACCES);
+
+        proc.complete_openat(&mut st, b"/etc/os-release", O_RDONLY);
+        let fd = LinuxArch::Aarch64.get_return(&st);
+        assert!(fd >= 0);
+        let fd = fd as u32;
+
+        // Read in two chunks via read_memfs (verifies offset tracking + EOF).
+        mk_call(&mut st, LinuxArch::Aarch64, LinuxSyscall::Read, [fd as u64, 0x8000, 12, 0, 0, 0]);
+        assert_eq!(
+            proc.dispatch_restricted(&mut st, RestrictedReason::Syscall),
+            DispatchAction::ReadCap {
+                fd,
+                cap: CAP_NONE,
+                buf_ptr: 0x8000,
+                len: 12,
+            }
+        );
+        let mut part1 = [0u8; 12];
+        assert_eq!(proc.read_memfs(fd, &mut part1), Ok(12));
+        let mut part2 = [0u8; 32];
+        let n2 = proc.read_memfs(fd, &mut part2).expect("read remainder");
+        assert_eq!(12 + n2, OS_RELEASE_DATA.len());
+        let mut full = [0u8; 32];
+        full[..12].copy_from_slice(&part1);
+        full[12..12 + n2].copy_from_slice(&part2[..n2]);
+        assert_eq!(&full[..OS_RELEASE_DATA.len()], OS_RELEASE_DATA);
+        assert_eq!(proc.read_memfs(fd, &mut part2), Ok(0));
+
+        // Close and verify subsequent read fails with -EBADF.
+        mk_call(&mut st, LinuxArch::Aarch64, LinuxSyscall::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        proc.dispatch_restricted(&mut st, RestrictedReason::Syscall);
+        assert_eq!(LinuxArch::Aarch64.get_return(&st), 0);
+        assert_eq!(proc.read_memfs(fd, &mut part2), Err(-errno::EBADF));
     }
 }

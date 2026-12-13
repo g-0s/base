@@ -5,8 +5,13 @@ pub const MAX_GRANTED_PATHS: usize = 16;
 pub const MAX_PATH_LEN: usize = 64;
 pub const MAX_VMAS: usize = 32;
 pub const MAX_SIGNALS: usize = 64;
+pub const MAX_IOV: usize = 1024;
 pub const RLIMIT_NLIMITS: usize = 16;
 pub const LINUX_PAGE_SIZE: u64 = 4096;
+pub const ROBUST_LIST_HEAD_SIZE: u64 = 24;
+
+pub const ARCH_SET_FS: u64 = 0x1002;
+pub const ARCH_GET_FS: u64 = 0x1003;
 
 pub mod errno {
     pub const EPERM: i64 = 1;
@@ -89,9 +94,19 @@ pub enum LinuxSyscall {
     Prlimit64,
     Getrandom,
     Nanosleep,
+    Readv,
+    Writev,
+    Mprotect,
+    ArchPrctl,
+    Gettid,
+    Getuid,
+    Geteuid,
+    Getgid,
+    Getegid,
+    SetRobustList,
 }
 
-const SYSCALL_TABLE: [(LinuxSyscall, u16, u16); 25] = [
+const SYSCALL_TABLE: [(LinuxSyscall, u16, u16); 35] = [
     (LinuxSyscall::Read, 0, 63),
     (LinuxSyscall::Write, 1, 64),
     (LinuxSyscall::OpenAt, 257, 56),
@@ -117,6 +132,16 @@ const SYSCALL_TABLE: [(LinuxSyscall, u16, u16); 25] = [
     (LinuxSyscall::Prlimit64, 302, 261),
     (LinuxSyscall::Getrandom, 318, 278),
     (LinuxSyscall::Nanosleep, 35, 101),
+    (LinuxSyscall::Readv, 19, 65),
+    (LinuxSyscall::Writev, 20, 66),
+    (LinuxSyscall::Mprotect, 10, 226),
+    (LinuxSyscall::ArchPrctl, 158, u16::MAX),
+    (LinuxSyscall::Gettid, 186, 178),
+    (LinuxSyscall::Getuid, 102, 174),
+    (LinuxSyscall::Geteuid, 107, 175),
+    (LinuxSyscall::Getgid, 104, 176),
+    (LinuxSyscall::Getegid, 108, 177),
+    (LinuxSyscall::SetRobustList, 273, 99),
 ];
 
 impl LinuxArch {
@@ -125,10 +150,10 @@ impl LinuxArch {
         while i < SYSCALL_TABLE.len() {
             let (sc, x86, arm) = SYSCALL_TABLE[i];
             let match_nr = match self {
-                Self::X86_64 => x86 as u64,
-                Self::Aarch64 => arm as u64,
+                Self::X86_64 => x86,
+                Self::Aarch64 => arm,
             };
-            if match_nr == nr {
+            if match_nr != u16::MAX && match_nr as u64 == nr {
                 return Some(sc);
             }
             i += 1;
@@ -141,9 +166,14 @@ impl LinuxArch {
         while i < SYSCALL_TABLE.len() {
             let (entry_sc, x86, arm) = SYSCALL_TABLE[i];
             if entry_sc as u8 == sc as u8 {
-                return match self {
-                    Self::X86_64 => x86 as u64,
-                    Self::Aarch64 => arm as u64,
+                let code = match self {
+                    Self::X86_64 => x86,
+                    Self::Aarch64 => arm,
+                };
+                return if code == u16::MAX {
+                    u64::MAX
+                } else {
+                    code as u64
                 };
             }
             i += 1;
@@ -194,6 +224,7 @@ pub enum FdKind {
     File,
     Pipe,
     Device,
+    MemFs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +235,7 @@ pub struct FdEntry {
     pub kind: FdKind,
     pub offset: u64,
     pub cloexec: bool,
+    pub memfs_idx: u8,
 }
 
 impl FdEntry {
@@ -214,6 +246,7 @@ impl FdEntry {
         kind: FdKind::File,
         offset: 0,
         cloexec: false,
+        memfs_idx: 0,
     };
 }
 
@@ -291,6 +324,8 @@ pub enum DispatchAction {
     Resume,
     ReadCap { fd: u32, cap: CapId, buf_ptr: u64, len: usize },
     WriteCap { fd: u32, cap: CapId, buf_ptr: u64, len: usize },
+    ReadvCap { fd: u32, cap: CapId, iov_ptr: u64, iovcnt: usize },
+    WritevCap { fd: u32, cap: CapId, iov_ptr: u64, iovcnt: usize },
     OpenPath { dirfd: i32, path_ptr: u64, flags: u64, mode: u64 },
     IoctlCap { fd: u32, cap: CapId, request: u64, arg: u64 },
     StatCap { fd: u32, cap: CapId, kind: FdKind, out_ptr: u64, is_statx: bool },
@@ -303,7 +338,9 @@ pub enum DispatchAction {
     GetRandom { buf_ptr: u64, len: usize, flags: u32 },
     Nanosleep { req_ptr: u64, rem_ptr: u64 },
     MapMemory { vaddr: u64, len: u64, rights: CapRights, backing_cap: Option<CapId> },
+    ProtectMemory { vaddr: u64, len: u64, rights: CapRights },
     UnmapMemory { vaddr: u64, len: u64 },
+    WriteTls { out_ptr: u64, tls: u64 },
     WaitMany { item: WaitItem, uaddr: u64, op: u32, timeout_ptr: u64 },
     ClockNow { clock_id: u64, out_ptr: u64 },
     WriteUname { out_ptr: u64, arch: LinuxArch },

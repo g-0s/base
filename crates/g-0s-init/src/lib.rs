@@ -195,6 +195,7 @@ impl Default for Supervisor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestStepResult {
+    Continue,
     WrotePayload,
     ExitedZero,
     Failed,
@@ -209,6 +210,11 @@ pub fn step_linux_guest_probe(
     ro_page: &[u8],
 ) -> GuestStepResult {
     match proc.dispatch_restricted(state, reason) {
+        DispatchAction::Resume => GuestStepResult::Continue,
+        DispatchAction::ClockNow { .. } => {
+            proc.arch.set_return(state, 0);
+            GuestStepResult::Continue
+        }
         DispatchAction::WriteCap {
             fd: 1,
             buf_ptr,
@@ -242,7 +248,59 @@ pub fn step_linux_guest_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compat_linux::{FdKind, LinuxArch, LinuxSyscall};
+    use compat_linux::{FdKind, LinuxArch, LinuxSyscall, CLOCK_MONOTONIC};
+
+    #[test]
+    fn linux_guest_probe_steps_four_syscall_sequence_on_both_arches() {
+        let mut ro_page = [0u8; 4096];
+        ro_page[0x80..0x80 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+
+        for arch in [LinuxArch::Aarch64, LinuxArch::X86_64] {
+            let mut proc = LinuxProcess::new(arch, 1, 0x0050_0000, 0x0060_0000, 0x0060_0000, CapId(9));
+            proc.grant_fd(1, CapId(9), CapRights::WRITE, FdKind::Console)
+                .expect("grant stdout");
+            let mut st = RestrictedState::default();
+
+            // 1. getuid -> 0 (Continue)
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::Getuid);
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::Continue
+            );
+            assert_eq!(arch.get_return(&st), 0);
+
+            // 2. clock_gettime(CLOCK_MONOTONIC, sp) -> 0 (Continue)
+            st.regs[0] = CLOCK_MONOTONIC;
+            st.regs[1] = 0x0040_1F00;
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::ClockGettime);
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::Continue
+            );
+            assert_eq!(arch.get_return(&st), 0);
+
+            // 3. write(1, msg, 17) -> 17 (WrotePayload)
+            st.regs[0] = 1;
+            st.regs[1] = LINUX_GUEST_CODE_VA + 0x80;
+            st.regs[2] = LINUX_GUEST_PAYLOAD.len() as u64;
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::Write);
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::WrotePayload
+            );
+            assert_eq!(arch.get_return(&st), 17);
+
+            // 4. exit_group(0) -> ExitedZero
+            st.regs[0] = (arch.get_return(&st) as u64).wrapping_sub(17);
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::ExitGroup);
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::ExitedZero
+            );
+            assert!(proc.has_exited());
+            assert_eq!(proc.exit_code(), 0);
+        }
+    }
 
     #[test]
     fn linux_guest_probe_steps_write_return_and_exit_zero_on_both_arches() {
