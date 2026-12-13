@@ -79,7 +79,14 @@ pub struct UserBootPage {
     pub report_oracle_ticks: [u64; 6],
     pub report_oracle_ns: [u64; 6],
     pub report_nvme_magic_ok: u64,
+    pub cap_guest_code_rw: u32,
+    pub cap_guest_code_rx: u32,
+    pub cap_guest_stack_rw: u32,
+    pub _pad_guest: u32,
+    pub report_linux_guest_ok: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<UserBootPage>() == 4096);
 
 impl UserBootPage {
     pub const fn zero() -> Self {
@@ -97,6 +104,8 @@ impl UserBootPage {
             report_nvme_serial: [0u8; 16], report_ui_fb_crc32c: 0, report_restart_us: 0,
             report_fault_pc: 0, report_fault_far: 0, report_probe_far: 0, report_boot_to_ui_us: 0,
             report_oracle_ticks: [0u64; 6], report_oracle_ns: [0u64; 6], report_nvme_magic_ok: 0,
+            cap_guest_code_rw: 0, cap_guest_code_rx: 0, cap_guest_stack_rw: 0, _pad_guest: 0,
+            report_linux_guest_ok: 0,
         }
     }
 }

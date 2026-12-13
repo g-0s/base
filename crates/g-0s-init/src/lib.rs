@@ -1,15 +1,18 @@
 #![no_std]
 #![deny(clippy::all)]
 
+use compat_linux::{DispatchAction, LinuxProcess};
 use g_0s_abi::{
-    CapId, CapRights, ComponentMeta, IpcMsg, SysError, SyscallBackend, ThreadCtrlOp, ABI_MAJOR,
-    ABI_MINOR, ABI_SCHEMA_HASH, CAP_NONE, META_MAGIC,
+    CapId, CapRights, ComponentMeta, IpcMsg, RestrictedReason, RestrictedState, SysError,
+    SyscallBackend, ThreadCtrlOp, ABI_MAJOR, ABI_MINOR, ABI_SCHEMA_HASH, CAP_NONE, META_MAGIC,
 };
 use g_0s_bus::opcode;
 
 g_0s_abi::declare_component_meta!(CapRights::CTRL.bits() | CapRights::GRANT.bits(), 64);
 
 pub const MAX_SERVICES: usize = 16;
+pub const LINUX_GUEST_CODE_VA: u64 = 0x0040_0000;
+pub const LINUX_GUEST_PAYLOAD: &[u8; 17] = b"hello-from-linux\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceState {
@@ -187,5 +190,91 @@ impl Supervisor {
 impl Default for Supervisor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestStepResult {
+    WrotePayload,
+    ExitedZero,
+    Failed,
+}
+
+/// Dispatches one restricted-mode exit from the EL0 Linux guest via `compat_linux::LinuxProcess`.
+pub fn step_linux_guest_probe(
+    proc: &mut LinuxProcess,
+    state: &mut RestrictedState,
+    reason: RestrictedReason,
+    code_va: u64,
+    ro_page: &[u8],
+) -> GuestStepResult {
+    match proc.dispatch_restricted(state, reason) {
+        DispatchAction::WriteCap {
+            fd: 1,
+            buf_ptr,
+            len,
+            ..
+        } => {
+            if buf_ptr < code_va || len != LINUX_GUEST_PAYLOAD.len() {
+                return GuestStepResult::Failed;
+            }
+            let off = (buf_ptr - code_va) as usize;
+            let Some(end) = off.checked_add(LINUX_GUEST_PAYLOAD.len()) else {
+                return GuestStepResult::Failed;
+            };
+            if end > ro_page.len() || &ro_page[off..end] != LINUX_GUEST_PAYLOAD {
+                return GuestStepResult::Failed;
+            }
+            proc.arch.set_return(state, LINUX_GUEST_PAYLOAD.len() as i64);
+            GuestStepResult::WrotePayload
+        }
+        DispatchAction::Exit { code } => {
+            if code == 0 {
+                GuestStepResult::ExitedZero
+            } else {
+                GuestStepResult::Failed
+            }
+        }
+        _ => GuestStepResult::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compat_linux::{FdKind, LinuxArch, LinuxSyscall};
+
+    #[test]
+    fn linux_guest_probe_steps_write_return_and_exit_zero_on_both_arches() {
+        let mut ro_page = [0u8; 4096];
+        ro_page[0x40..0x40 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+
+        for arch in [LinuxArch::Aarch64, LinuxArch::X86_64] {
+            let mut proc = LinuxProcess::new(arch, 1, 0x0050_0000, 0x0060_0000, 0x0060_0000, CapId(9));
+            proc.grant_fd(1, CapId(9), CapRights::WRITE, FdKind::Console)
+                .expect("grant stdout");
+            let mut st = RestrictedState::default();
+            st.regs[0] = 1;
+            st.regs[1] = LINUX_GUEST_CODE_VA + 0x40;
+            st.regs[2] = LINUX_GUEST_PAYLOAD.len() as u64;
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::Write);
+
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::WrotePayload
+            );
+            assert_eq!(arch.get_return(&st), 17);
+
+            // Simulate guest `sub x0, x0, #17` / `sub rax, 17; mov rdi, rax` -> exit_group(0)
+            let ret_after_sub = (arch.get_return(&st) as u64).wrapping_sub(17);
+            st.regs[0] = ret_after_sub;
+            st.regs[8] = arch.encode_syscall(LinuxSyscall::ExitGroup);
+            assert_eq!(
+                step_linux_guest_probe(&mut proc, &mut st, RestrictedReason::Syscall, LINUX_GUEST_CODE_VA, &ro_page),
+                GuestStepResult::ExitedZero
+            );
+            assert!(proc.has_exited());
+            assert_eq!(proc.exit_code(), 0);
+        }
     }
 }

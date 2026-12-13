@@ -91,7 +91,7 @@ pub enum LinuxSyscall {
     Nanosleep,
 }
 
-const SYSCALL_TABLE: [(LinuxSyscall, u64, u64); 25] = [
+const SYSCALL_TABLE: [(LinuxSyscall, u16, u16); 25] = [
     (LinuxSyscall::Read, 0, 63),
     (LinuxSyscall::Write, 1, 64),
     (LinuxSyscall::OpenAt, 257, 56),
@@ -125,8 +125,8 @@ impl LinuxArch {
         while i < SYSCALL_TABLE.len() {
             let (sc, x86, arm) = SYSCALL_TABLE[i];
             let match_nr = match self {
-                Self::X86_64 => x86,
-                Self::Aarch64 => arm,
+                Self::X86_64 => x86 as u64,
+                Self::Aarch64 => arm as u64,
             };
             if match_nr == nr {
                 return Some(sc);
@@ -142,8 +142,8 @@ impl LinuxArch {
             let (entry_sc, x86, arm) = SYSCALL_TABLE[i];
             if entry_sc as u8 == sc as u8 {
                 return match self {
-                    Self::X86_64 => x86,
-                    Self::Aarch64 => arm,
+                    Self::X86_64 => x86 as u64,
+                    Self::Aarch64 => arm as u64,
                 };
             }
             i += 1;

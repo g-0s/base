@@ -2,43 +2,46 @@
 #![no_main]
 #![deny(clippy::all)]
 
+use compat_linux::{FdKind, LinuxArch, LinuxProcess};
 use core::panic::PanicInfo;
 use g_0s_abi::{
-    CapId, CapRights, ComponentEntry, CrashLogHeader, ImgHeader, IommuMapReq, SysError,
-    SyscallBackend, ThreadCtrlOp, WaitItem, ABI_SCHEMA_HASH, IMG_MAGIC,
+    CapId, CapRights, ComponentEntry, CrashLogHeader, ImgHeader, IommuMapReq, RestrictedState,
+    SysError, SyscallBackend, ThreadCtrlOp, WaitItem, ABI_SCHEMA_HASH, IMG_MAGIC,
 };
 use g_0s_bus::{
     boot_page_mut, mapped_slice_mut, mapped_slice_ro, opcode, probe_read_u64, write_boot_page,
     HwSyscall, UserBootPage, USER_BOOT_PAGE_VA, USER_STACK_BASE, USER_STACK_TOP,
 };
+use g_0s_init::{
+    step_linux_guest_probe, GuestStepResult, LINUX_GUEST_CODE_VA, LINUX_GUEST_PAYLOAD,
+};
 
 const SCRATCH_CODE_VA: u64 = 0x0500_0000;
 const SCRATCH_DATA_VA: u64 = 0x0510_0000;
 const SCRATCH_BOOT_VA: u64 = 0x0520_0000;
+const GUEST_SCRATCH_VA: u64 = 0x0540_0000;
 const WX_TEST_VA: u64 = 0x0580_0000;
+const GUEST_STACK_VA: u64 = 0x0040_1000;
 
 fn r16(buf: &[u8], off: usize) -> u16 {
-    if off + 2 > buf.len() {
-        return 0;
+    match buf.get(off..off + 2) {
+        Some(s) => u16::from_le_bytes([s[0], s[1]]),
+        None => 0,
     }
-    u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
 fn r32(buf: &[u8], off: usize) -> u32 {
-    if off + 4 > buf.len() {
-        return 0;
+    match buf.get(off..off + 4) {
+        Some(s) => u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        None => 0,
     }
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 fn r64(buf: &[u8], off: usize) -> u64 {
-    if off + 8 > buf.len() {
-        return 0;
+    match buf.get(off..off + 8) {
+        Some(s) => u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+        None => 0,
     }
-    u64::from_le_bytes([
-        buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5],
-        buf[off + 6], buf[off + 7],
-    ])
 }
 
 fn name_eq(raw: &[u8], target: &[u8]) -> bool {
@@ -63,7 +66,7 @@ fn find_elf_in_bundle<'a>(bundle: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let schema = r64(bundle, 32);
     let entries_off = r32(bundle, 48) as usize;
     let _hdr_size = core::mem::size_of::<ImgHeader>();
-    if &bundle[0..8] != &IMG_MAGIC || schema != ABI_SCHEMA_HASH {
+    if bundle[0..8] != IMG_MAGIC || schema != ABI_SCHEMA_HASH {
         return None;
     }
     let esz = core::mem::size_of::<ComponentEntry>();
@@ -158,7 +161,7 @@ fn respawn_drv_nvme(sys: &HwSyscall, bp: &UserBootPage) -> Option<CapId> {
 
     let _ = sys.sys_mem_unmap(self_sp, SCRATCH_CODE_VA, 16);
     let _ = sys.sys_mem_unmap(self_sp, SCRATCH_DATA_VA, 16);
-    let _ = sys.sys_mem_unmap(self_sp, bp.bundle_va, ((bp.bundle_len + 4095) / 4096) as u32);
+    let _ = sys.sys_mem_unmap(self_sp, bp.bundle_va, bp.bundle_len.div_ceil(4096) as u32);
     if code_base == u64::MAX {
         return None;
     }
@@ -250,6 +253,125 @@ fn probe_v2_syscalls(sys: &HwSyscall, bp: &UserBootPage) -> bool {
         && sys.sys_wait(CapId(bp.cap_notify), 0) == Ok(0x02);
 
     iommu_ok && wait_ok
+}
+
+fn probe_linux_el0_guest(sys: &HwSyscall, bp: &mut UserBootPage) -> bool {
+    let self_sp = CapId(bp.cap_self_space);
+    let rw = CapRights::READ.union(CapRights::WRITE);
+    let rx = CapRights::READ.union(CapRights::EXEC);
+    let Ok(guest_sp) = sys.sys_space_create(CapId(bp.cap_extra2), CapId(bp.cap_fault_ep)) else {
+        return false;
+    };
+    if sys
+        .sys_mem_map(self_sp, CapId(bp.cap_guest_code_rw), GUEST_SCRATCH_VA, rw)
+        .is_err()
+    {
+        return false;
+    }
+    let page = mapped_slice_mut(GUEST_SCRATCH_VA, 4096);
+    page.fill(0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        const CODE: [u32; 9] = [
+            0xd280_0020,
+            0x1000_01e1,
+            0xd280_0222,
+            0xd280_0808,
+            0xd400_0001,
+            0xd100_4400,
+            0xd280_0bc8,
+            0xd400_0001,
+            0x1400_0000,
+        ];
+        let mut i = 0usize;
+        while i < CODE.len() {
+            page[i * 4..i * 4 + 4].copy_from_slice(&CODE[i].to_le_bytes());
+            i += 1;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        const CODE: [u8; 48] = [
+            0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x32, 0x00, 0x00, 0x00,
+            0x48, 0xc7, 0xc2, 0x11, 0x00, 0x00, 0x00, 0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,
+            0x0f, 0x05, 0x48, 0x83, 0xe8, 0x11, 0x48, 0x89, 0xc7, 0x48, 0xc7, 0xc0, 0xe7, 0x00,
+            0x00, 0x00, 0x0f, 0x05, 0xeb, 0xfe,
+        ];
+        page[..CODE.len()].copy_from_slice(&CODE);
+    }
+    page[0x40..0x40 + LINUX_GUEST_PAYLOAD.len()].copy_from_slice(LINUX_GUEST_PAYLOAD);
+    if sys.sys_mem_unmap(self_sp, GUEST_SCRATCH_VA, 1).is_err() {
+        return false;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    let arch = LinuxArch::Aarch64;
+    #[cfg(target_arch = "x86_64")]
+    let arch = LinuxArch::X86_64;
+
+    let mut proc = LinuxProcess::new(
+        arch,
+        1,
+        0x0050_0000,
+        0x0060_0000,
+        0x0060_0000,
+        CapId(bp.cap_notify),
+    );
+    if proc
+        .grant_fd(1, CapId(bp.cap_notify), CapRights::WRITE, FdKind::Console)
+        .is_err()
+    {
+        return false;
+    }
+    if sys
+        .sys_mem_map(guest_sp, CapId(bp.cap_guest_code_rx), LINUX_GUEST_CODE_VA, rx)
+        .is_err()
+        || sys
+            .sys_mem_map(guest_sp, CapId(bp.cap_guest_stack_rw), GUEST_STACK_VA, rw)
+            .is_err()
+        || sys
+            .sys_mem_map(
+                self_sp,
+                CapId(bp.cap_guest_code_rx),
+                GUEST_SCRATCH_VA,
+                CapRights::READ,
+            )
+            .is_err()
+    {
+        let _ = sys.sys_mem_unmap(self_sp, GUEST_SCRATCH_VA, 1);
+        return false;
+    }
+
+    let ro_view = mapped_slice_ro(GUEST_SCRATCH_VA, 4096);
+    let mut st = RestrictedState {
+        pc: LINUX_GUEST_CODE_VA,
+        sp: GUEST_STACK_VA + 0x0F00,
+        ..RestrictedState::default()
+    };
+    let mut wrote_ok = false;
+    let mut exited_ok = false;
+    let mut step = 0usize;
+    while step < 8 {
+        let Ok(reason) = sys.sys_restricted_enter(guest_sp, &mut st, 0) else {
+            break;
+        };
+        match step_linux_guest_probe(&mut proc, &mut st, reason, LINUX_GUEST_CODE_VA, ro_view) {
+            GuestStepResult::WrotePayload => wrote_ok = true,
+            GuestStepResult::ExitedZero => {
+                exited_ok = true;
+                break;
+            }
+            GuestStepResult::Failed => break,
+        }
+        step += 1;
+    }
+    let _ = sys.sys_mem_unmap(self_sp, GUEST_SCRATCH_VA, 1);
+    if wrote_ok && exited_ok {
+        bp.report_linux_guest_ok = 1;
+        true
+    } else {
+        false
+    }
 }
 
 #[no_mangle]
@@ -428,7 +550,7 @@ pub extern "C" fn _start(bp_va: u64) -> ! {
         mask |= 1 << 5;
     }
 
-    if !probe_v2_syscalls(&sys, bp) {
+    if !probe_v2_syscalls(&sys, bp) || !probe_linux_el0_guest(&sys, bp) {
         mask = 0;
     }
 

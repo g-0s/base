@@ -13,6 +13,7 @@ members = [
     "crates/drv-hid",
     "crates/drv-host-gpu",
     "crates/drv-host-win10",
+    "crates/drv-host-driverkit",
     "crates/compat-linux",
     "crates/compat-android",
     "crates/ui-sbm",

@@ -1,0 +1,22 @@
+[package]
+name = "drv-host-driverkit"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-unsafe Mach-O 64 DriverKit compartment host, symbol/entitlement verifier, and IOKit-to-IOMMU translator for g-0s V2"
+
+[lib]
+name = "drv_host_driverkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-host-driverkit"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }

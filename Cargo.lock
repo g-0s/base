@@ -51,6 +51,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-host-driverkit"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
 name = "drv-host-gpu"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +118,7 @@ dependencies = [
 name = "g-0s-init"
 version = "0.1.0"
 dependencies = [
+ "compat-linux",
  "g-0s-abi",
  "g-0s-bus",
 ]
