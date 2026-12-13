@@ -12,7 +12,9 @@ members = [
     "crates/svc-iommu",
     "crates/drv-hid",
     "crates/drv-host-gpu",
+    "crates/drv-host-win10",
     "crates/compat-linux",
+    "crates/compat-android",
     "crates/ui-sbm",
 ]
 

@@ -4,8 +4,8 @@
 
 use core::panic::PanicInfo;
 use g_0s_abi::{
-    CapId, CapRights, ComponentEntry, CrashLogHeader, ImgHeader, SysError, SyscallBackend,
-    ThreadCtrlOp, ABI_SCHEMA_HASH, IMG_MAGIC,
+    CapId, CapRights, ComponentEntry, CrashLogHeader, ImgHeader, IommuMapReq, SysError,
+    SyscallBackend, ThreadCtrlOp, WaitItem, ABI_SCHEMA_HASH, IMG_MAGIC,
 };
 use g_0s_bus::{
     boot_page_mut, mapped_slice_mut, mapped_slice_ro, opcode, probe_read_u64, write_boot_page,
@@ -220,6 +220,38 @@ fn respawn_drv_nvme(sys: &HwSyscall, bp: &UserBootPage) -> Option<CapId> {
     Some(new_tid)
 }
 
+fn probe_v2_syscalls(sys: &HwSyscall, bp: &UserBootPage) -> bool {
+    let Ok(dom_cap) = sys.iommu_create_domain(0x0100) else {
+        return false;
+    };
+    let req = IommuMapReq {
+        domain_cap: dom_cap,
+        mem_cap: CapId(bp.cap_mem7),
+        iova: 0x1000_0000,
+        len: 4096,
+        rights: CapRights::READ.union(CapRights::WRITE).union(CapRights::DMA),
+        _pad: 0,
+    };
+    let iommu_ok = sys.iommu_map(&req).is_ok()
+        && sys.iommu_check_dma(dom_cap, 0x1000_0000, 64, true).is_ok()
+        && sys.iommu_check_dma(dom_cap, 0x2000_0000, 64, false) == Err(SysError::Fault)
+        && sys.iommu_faults(dom_cap) == Ok(1)
+        && sys.sys_cap_revoke(dom_cap).is_ok()
+        && sys.iommu_check_dma(dom_cap, 0x1000_0000, 64, false) == Err(SysError::InvalidCap);
+
+    let mut items = [WaitItem {
+        cap: CapId(bp.cap_notify),
+        mask: 0x10,
+        observed: 0,
+    }];
+    let wait_ok = sys.sys_notify(CapId(bp.cap_notify), 0x12).is_ok()
+        && sys.sys_wait_many(&mut items, 0) == Ok(1)
+        && items[0].observed == 0x10
+        && sys.sys_wait(CapId(bp.cap_notify), 0) == Ok(0x02);
+
+    iommu_ok && wait_ok
+}
+
 #[no_mangle]
 #[link_section = ".text.boot"]
 pub extern "C" fn _start(bp_va: u64) -> ! {
@@ -394,6 +426,10 @@ pub extern "C" fn _start(bp_va: u64) -> ! {
     bp.report_oracle_ns[5] = ns1.saturating_sub(ns0);
     if o6 {
         mask |= 1 << 5;
+    }
+
+    if !probe_v2_syscalls(&sys, bp) {
+        mask = 0;
     }
 
     bp.report_oracles_mask = mask;

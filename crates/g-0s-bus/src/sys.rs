@@ -182,45 +182,85 @@ impl HwSyscall {
         Ok((pc, ret.r[1], ret.r[2] as u32))
     }
 
-    /// Invokes `SyscallNum::IommuCtrl` to apply an IOMMU domain control/mapping operation.
-    pub fn sys_iommu_ctrl(&self, op: u32, req: &IommuMapReq) -> Result<u64, SysError> {
-        if req.domain_cap == CAP_NONE || req.rights.violates_wx() {
-            return Err(SysError::InvalidRights);
-        }
+    /// Invokes `SyscallNum::IommuCtrl` (`a[0]=op, a[1]=a0, a[2]=a1, a[3]=a2`).
+    pub fn sys_iommu_ctrl(&self, op: u32, a0: u64, a1: u64, a2: u64) -> Result<u64, SysError> {
         let ret = raw_syscall(
             SyscallNum::IommuCtrl as u32,
-            [
-                req.domain_cap.0 as u64,
-                op as u64,
-                req.mem_cap.0 as u64,
-                req.iova,
-                req.len,
-                req.rights.0 as u64,
-                (req as *const IommuMapReq) as u64,
-                0,
-                0,
-            ],
+            [op as u64, a0, a1, a2, 0, 0, 0, 0, 0],
         );
         decode_err(ret.r[0])
     }
 
-    /// Invokes `SyscallNum::VmEnter` to enter a `VmCap` guest vCPU until VM-exit.
-    pub fn sys_vm_enter(&self, vm_cap: CapId, vcpu_id: u32) -> Result<VmExitInfo, SysError> {
+    pub fn iommu_create_domain(&self, bdf_or_stream: u32) -> Result<CapId, SysError> {
+        self.sys_iommu_ctrl(0, bdf_or_stream as u64, 0, 0)
+            .map(|v| CapId(v as u32))
+    }
+
+    pub fn iommu_map(&self, req: &IommuMapReq) -> Result<(), SysError> {
+        if req.domain_cap == CAP_NONE || req.mem_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        if req.rights.violates_wx() {
+            return Err(SysError::InvalidRights);
+        }
+        self.sys_iommu_ctrl(1, (req as *const IommuMapReq) as u64, 0, 0)
+            .map(|_| ())
+    }
+
+    pub fn iommu_unmap(&self, domain_cap: CapId, iova: u64) -> Result<(), SysError> {
+        if domain_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        self.sys_iommu_ctrl(2, domain_cap.0 as u64, iova, 0)
+            .map(|_| ())
+    }
+
+    pub fn iommu_faults(&self, domain_cap: CapId) -> Result<u64, SysError> {
+        if domain_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        self.sys_iommu_ctrl(3, domain_cap.0 as u64, 0, 0)
+    }
+
+    pub fn iommu_check_dma(
+        &self,
+        domain_cap: CapId,
+        iova: u64,
+        len: u64,
+        is_write: bool,
+    ) -> Result<u64, SysError> {
+        if domain_cap == CAP_NONE {
+            return Err(SysError::InvalidCap);
+        }
+        if (len >> 63) != 0 {
+            return Err(SysError::InvalidArg);
+        }
+        let arg2 = len | ((is_write as u64) << 63);
+        self.sys_iommu_ctrl(4, domain_cap.0 as u64, iova, arg2)
+    }
+
+    /// Invokes `SyscallNum::VmEnter` (`a[0]=vm_cap, a[1]=&mut VmExitInfo, a[2]=kick_flags`).
+    pub fn sys_vm_enter(&self, vm_cap: CapId, kick_flags: u64) -> Result<VmExitInfo, SysError> {
         if vm_cap == CAP_NONE {
             return Err(SysError::InvalidCap);
         }
+        let mut exit = VmExitInfo::default();
         let ret = raw_syscall(
             SyscallNum::VmEnter as u32,
-            [vm_cap.0 as u64, vcpu_id as u64, 0, 0, 0, 0, 0, 0, 0],
+            [
+                vm_cap.0 as u64,
+                (&mut exit as *mut VmExitInfo) as u64,
+                kick_flags,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
         decode_err(ret.r[0])?;
-        Ok(VmExitInfo {
-            reason: ret.r[1] as u32,
-            _pad: 0,
-            gpa: ret.r[2],
-            info0: ret.r[3],
-            info1: ret.r[4],
-        })
+        Ok(exit)
     }
 
     /// Invokes `SyscallNum::RestrictedEnter` to execute in a restricted address-space view.
@@ -513,7 +553,13 @@ mod tests {
             rights: CapRights::WRITE.union(CapRights::EXEC),
             _pad: 0,
         };
-        assert_eq!(sys.sys_iommu_ctrl(1, &bad_wx), Err(SysError::InvalidRights));
+        assert_eq!(sys.iommu_map(&bad_wx), Err(SysError::InvalidRights));
+
+        let bad_cap = IommuMapReq {
+            domain_cap: CAP_NONE,
+            ..bad_wx
+        };
+        assert_eq!(sys.iommu_map(&bad_cap), Err(SysError::InvalidCap));
 
         let good_req = IommuMapReq {
             domain_cap: CapId(1),
@@ -523,13 +569,31 @@ mod tests {
             rights: CapRights::READ.union(CapRights::DMA),
             _pad: 0,
         };
+        assert_eq!(sys.iommu_create_domain(0x0100), Err(SysError::InvalidSyscall));
+        assert_eq!(sys.iommu_map(&good_req), Err(SysError::InvalidSyscall));
+        assert_eq!(sys.iommu_unmap(CAP_NONE, 0x1000), Err(SysError::InvalidCap));
+        assert_eq!(sys.iommu_unmap(CapId(1), 0x1000), Err(SysError::InvalidSyscall));
+        assert_eq!(sys.iommu_faults(CAP_NONE), Err(SysError::InvalidCap));
+        assert_eq!(sys.iommu_faults(CapId(1)), Err(SysError::InvalidSyscall));
         assert_eq!(
-            sys.sys_iommu_ctrl(1, &good_req),
+            sys.iommu_check_dma(CAP_NONE, 0x1000, 64, false),
+            Err(SysError::InvalidCap)
+        );
+        assert_eq!(
+            sys.iommu_check_dma(CapId(1), 0x1000, 1u64 << 63, false),
+            Err(SysError::InvalidArg)
+        );
+        assert_eq!(
+            sys.iommu_check_dma(CapId(1), 0x1000, 64, true),
+            Err(SysError::InvalidSyscall)
+        );
+        assert_eq!(
+            sys.sys_iommu_ctrl(1, (&good_req as *const IommuMapReq) as u64, 0, 0),
             Err(SysError::InvalidSyscall)
         );
 
         assert_eq!(sys.sys_vm_enter(CAP_NONE, 0), Err(SysError::InvalidCap));
-        assert_eq!(sys.sys_vm_enter(CapId(3), 0), Err(SysError::InvalidSyscall));
+        assert_eq!(sys.sys_vm_enter(CapId(3), 1), Err(SysError::InvalidSyscall));
 
         let mut st = RestrictedState::default();
         assert_eq!(

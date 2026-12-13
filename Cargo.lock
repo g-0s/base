@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat-android"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
 name = "compat-linux"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +52,13 @@ dependencies = [
 
 [[package]]
 name = "drv-host-gpu"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
+name = "drv-host-win10"
 version = "0.1.0"
 dependencies = [
  "g-0s-abi",

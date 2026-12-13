@@ -1,0 +1,22 @@
+[package]
+name = "compat-android"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-unsafe capability-scoped Binder/Parcel/Treble ServiceManager and Gralloc-to-GpuBufDesc adapter for g-0s V2"
+
+[lib]
+name = "compat_android"
+path = "src/lib.rs"
+
+[[bin]]
+name = "compat-android"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }

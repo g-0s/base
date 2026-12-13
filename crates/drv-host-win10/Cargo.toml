@@ -1,0 +1,22 @@
+[package]
+name = "drv-host-win10"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-unsafe PE32+ Windows driver compartment host, import verifier, and WDF/IRP-to-IOMMU translator for g-0s V2"
+
+[lib]
+name = "drv_host_win10"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-host-win10"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
